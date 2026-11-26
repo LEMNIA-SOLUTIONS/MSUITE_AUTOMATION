@@ -1242,7 +1242,7 @@ class TestNotifyStep(unittest.TestCase):
 					mock_logger.return_value.warning.assert_not_called()
 				else:
 					self.assertEqual(ctx.entry.get("over_cap"), expected_over_cap)
-					mock_logger.assert_called_with("msuite_automation")
+					mock_logger.assert_called_with(notify.LOGGER_NAME)
 					mock_logger.return_value.warning.assert_called_once()
 
 		# Guard when ctx.entry is None or absent on an over-cap run.
@@ -1291,3 +1291,173 @@ class TestNotifyStep(unittest.TestCase):
 		self.assertEqual(res2, RESULT_SENT)
 		self.assertEqual(mock_push.call_count, cap)
 		self.assertEqual(ctx_over.entry.get("over_cap"), 1)
+
+	@patch("frappe.publish_realtime")
+	@patch("frappe.enqueue")
+	@patch(PUSH_PATH, return_value=["PNL-RETRY-CHAIN"])
+	def test_retry_of_retry_still_skips_notify_already_sent(self, mock_push, _mock_enqueue, _mock_realtime):
+		"""Verify retrying a failed retry run still skips a Notify step already sent in run1.
+
+		Args:
+			mock_push: Mocked enqueue_push callable.
+			_mock_enqueue: Mocked frappe.enqueue callable.
+			_mock_realtime: Mocked frappe.publish_realtime callable.
+
+		Returns:
+			None. Asserts run2 and run3 skip Notify and total bell/push counts stay 1.
+		"""
+		frappe.set_user("Administrator")
+		u1 = _ensure_user("retry_chain", enabled=1)
+		todo = _make_todo(owner=u1)
+		auto_name = _make_automation(
+			[
+				dict(_step(step_id="n1", notify_users=json.dumps([u1]), notify_title="ZZ notify chain {{ doc.name }}")),
+				{"step_id": "u1", "step_type": UPDATE_FIELD, "update_field": "status", "update_value": "Closed"},
+			],
+			[("t1", "", "n1"), ("n1", "", "u1")],
+			send_frequency="Every time",
+		)
+
+		with patch.object(steps, "_save_field", side_effect=frappe.ValidationError("bad value 1")):
+			run1 = executor.run_automation(auto_name, "t1", "ToDo", todo.name)
+
+		self.assertEqual(frappe.db.get_value(RUN_DOCTYPE, run1, "status"), RUN_STATUS_FAILED)
+		self.assertEqual(frappe.db.count("Notification Log", {"for_user": u1, "document_type": "ToDo", "document_name": todo.name}), 1)
+		self.assertEqual(mock_push.call_count, 1)
+
+		res2 = api.retry_run(run1)
+		with patch.object(steps, "_save_field", side_effect=frappe.ValidationError("bad value 2")):
+			executor.deliver_outbox(res2["name"])
+
+		run2_rows = frappe.get_all(RUN_DOCTYPE, filters={"automation": auto_name, "name": ("!=", run1)}, fields=["name", "status", "log"])
+		self.assertEqual(len(run2_rows), 1)
+		run2 = run2_rows[0]
+		self.assertEqual(run2.status, RUN_STATUS_FAILED)
+		log2 = json.loads(run2.log)
+		n1_entry2 = next(e for e in log2 if e["step_id"] == "n1")
+		self.assertEqual(n1_entry2["result"], RESULT_SKIPPED_ALREADY_SENT)
+		self.assertEqual(frappe.db.count("Notification Log", {"for_user": u1, "document_type": "ToDo", "document_name": todo.name}), 1)
+		self.assertEqual(mock_push.call_count, 1)
+
+		res3 = api.retry_run(run2.name)
+		executor.deliver_outbox(res3["name"])
+
+		run3_rows = frappe.get_all(
+			RUN_DOCTYPE,
+			filters={"automation": auto_name, "name": ("not in", [run1, run2.name])},
+			fields=["name", "status", "log"],
+		)
+		self.assertEqual(len(run3_rows), 1)
+		run3 = run3_rows[0]
+		self.assertEqual(run3.status, RUN_STATUS_COMPLETED)
+		log3 = json.loads(run3.log)
+		n1_entry3 = next(e for e in log3 if e["step_id"] == "n1")
+		self.assertEqual(n1_entry3["result"], RESULT_SKIPPED_ALREADY_SENT)
+		self.assertEqual(n1_entry3.get(STEP_OUTCOME_KEY), STEP_STATUS_SKIPPED)
+		self.assertEqual(n1_entry3.get("reason"), SKIP_REASON_ALREADY_SENT)
+		self.assertEqual(frappe.db.count("Notification Log", {"for_user": u1, "document_type": "ToDo", "document_name": todo.name}), 1)
+		self.assertEqual(mock_push.call_count, 1)
+
+	@patch("frappe.publish_realtime")
+	@patch(PUSH_PATH)
+	def test_specific_users_mixed_case_creates_bell_row(self, mock_push, mock_realtime):
+		"""Verify Specific Users mode with mixed-case user ID creates a Notification Log bell row.
+
+		Args:
+			mock_push: Mocked enqueue_push callable.
+			mock_realtime: Mocked frappe.publish_realtime callable.
+
+		Returns:
+			None. Asserts Notification Log row is inserted and step succeeds.
+		"""
+		u1 = _ensure_user("alice", enabled=1)
+		mixed_case_id = f"Alice@{u1.split('@', 1)[1].upper()}"
+		step = _step(
+			notify_push=0,
+			notify_in_app=1,
+			notify_mode=NOTIFY_MODE_SPECIFIC_USERS,
+			notify_users=json.dumps([mixed_case_id]),
+			notify_title="ZZ notify mixed case {{ doc.name }}",
+			notify_body="Mixed case body",
+		)
+		doc = frappe._dict(doctype="ToDo", name="T-MIXED-CASE", description="desc")
+		ctx = _ctx(step, doc, value="v-mixed-case")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		mock_push.assert_not_called()
+		mock_realtime.assert_called()
+		self.assertEqual(
+			frappe.db.count("Notification Log", {"document_type": "ToDo", "document_name": "T-MIXED-CASE", "subject": "ZZ notify mixed case T-MIXED-CASE"}),
+			1,
+		)
+
+	@patch("frappe.log_error")
+	@patch("frappe.publish_realtime")
+	@patch(PUSH_PATH, side_effect=RuntimeError("push service down"))
+	def test_both_channels_field_non_user_push_raises_is_step_error(self, mock_push, mock_realtime, mock_log_error):
+		"""Verify Field mode with only a non-User email and failing push creates no bell row and errors.
+
+		Args:
+			mock_push: Mocked enqueue_push callable raising RuntimeError.
+			mock_realtime: Mocked frappe.publish_realtime callable.
+			mock_log_error: Mocked frappe.log_error callable.
+
+		Returns:
+			None. Asserts no bell row is created and step outcome is push failed error.
+		"""
+		non_user = "outside_only@outside.invalid"
+		step = _step(
+			notify_push=1,
+			notify_in_app=1,
+			notify_mode=NOTIFY_MODE_FIELD,
+			notify_field="custom_recipients",
+			notify_title="ZZ notify field push fail {{ doc.name }}",
+		)
+		doc = frappe._dict(doctype="ToDo", name="T-FIELD-PUSH-ERR", description="d", custom_recipients=non_user)
+		ctx = _ctx(step, doc, value="v-field-push-err")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res.outcome_status, STEP_STATUS_ERROR)
+		self.assertEqual(res.reason, constants.NOTIFY_ERROR_PUSH_FAILED.format("push service down"))
+		mock_push.assert_called_once()
+		mock_log_error.assert_called_once()
+		mock_realtime.assert_not_called()
+		self.assertEqual(
+			frappe.db.count("Notification Log", {"document_type": "ToDo", "document_name": "T-FIELD-PUSH-ERR"}),
+			0,
+		)
+
+	@patch("frappe.log_error")
+	@patch(PUSH_PATH, side_effect=RuntimeError(""))
+	@patch(IN_APP_PATH)
+	def test_push_error_empty_message_falls_back_to_class_name(self, mock_in_app, mock_push, mock_log_error):
+		"""Verify empty exception message falls back to exception class name in step error text.
+
+		Args:
+			mock_in_app: Mocked create_notification_log callable.
+			mock_push: Mocked enqueue_push callable raising RuntimeError("").
+			mock_log_error: Mocked frappe.log_error callable.
+
+		Returns:
+			None. Asserts step error reason is 'push failed: RuntimeError'.
+		"""
+		u1 = _ensure_user("empty_err_user", enabled=1)
+		step = _step(
+			notify_push=1,
+			notify_in_app=0,
+			notify_users=json.dumps([u1]),
+			notify_title="ZZ notify empty err {{ doc.name }}",
+		)
+		doc = frappe._dict(doctype="ToDo", name="T-EMPTY-ERR", description="d")
+		ctx = _ctx(step, doc, value="v-empty-err")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res.outcome_status, STEP_STATUS_ERROR)
+		self.assertEqual(res.reason, constants.NOTIFY_ERROR_PUSH_FAILED.format("RuntimeError"))
+		mock_push.assert_called_once()
+		mock_log_error.assert_called_once()
+		mock_in_app.assert_not_called()

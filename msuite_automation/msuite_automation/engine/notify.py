@@ -35,6 +35,7 @@ from msuite_automation.msuite_automation.constants import (
 	step_error,
 	step_skipped,
 )
+from msuite_core.constants import LOGGER_NAME
 from msuite_core.services.notifications import sanitize_route
 from msuite_automation.msuite_automation.engine.filters import field_value
 from msuite_automation.msuite_automation.engine.graph import g
@@ -366,7 +367,7 @@ def send_notification(ctx, step) -> StepOutcome:
 			entry = getattr(ctx, "entry", None)
 			if isinstance(entry, dict):
 				entry["over_cap"] = over_cap
-			frappe.logger("msuite_automation").warning(
+			frappe.logger(LOGGER_NAME).warning(
 				f"Notify step {g(step, 'step_id')}: {over_cap} recipient(s) over cap ({NOTIFY_MAX_RECIPIENTS}) skipped"
 			)
 
