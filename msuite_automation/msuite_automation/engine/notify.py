@@ -430,20 +430,22 @@ def send_notification(ctx, step) -> StepOutcome:
 				f"Notify step {g(step, 'step_id')}: {over_cap} recipient(s) over cap ({NOTIFY_MAX_RECIPIENTS}) skipped"
 			)
 
+		# Every mode except Field on Record already returned enabled Users only, so skip the second lookup.
+		if not use_in_app:
+			enabled_users = set()
+		elif g(step, "notify_mode") == NOTIFY_MODE_FIELD:
+			enabled_users = _users_by_enabled(recipients, 1)
+		else:
+			enabled_users = {recipient.lower() for recipient in recipients}
+
 		user_emails: dict[str, str] = {}
-		if use_in_app or use_email:
+		if use_email:
 			for row in frappe.get_all(
 				"User",
 				filters={"name": ["in", recipients], "enabled": 1},
 				fields=["name", "email"],
 			):
 				user_emails[row.name.lower()] = (row.email or "").strip()
-
-		push_fn = None
-		if use_push and NOTIFY_APP in (frappe.get_installed_apps() or []):
-			from msuite_notification.services.queue import enqueue_push
-
-			push_fn = enqueue_push
 
 		email_enabled = use_email
 		if email_enabled and not _has_outgoing_email_account(doctype):
@@ -457,9 +459,15 @@ def send_notification(ctx, step) -> StepOutcome:
 		email_message = _build_email_message(title, body, route) if email_enabled else ""
 		seen_emails: set[str] = set()
 
+		push_fn = None
+		if use_push and NOTIFY_APP in (frappe.get_installed_apps() or []):
+			from msuite_notification.services.queue import enqueue_push
+
+			push_fn = enqueue_push
+
 		delivered = False
 		for recipient in recipients:
-			if use_in_app and recipient.lower() in user_emails:
+			if use_in_app and recipient.lower() in enabled_users:
 				try:
 					create_notification_log(
 						recipient=recipient,
