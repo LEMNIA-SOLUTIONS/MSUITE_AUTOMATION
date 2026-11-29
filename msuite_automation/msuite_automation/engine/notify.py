@@ -341,7 +341,7 @@ def _build_email_message(title: str, body: str, route: str) -> str:
 
 
 def send_notification(ctx, step) -> StepOutcome:
-	"""Execute a Send Notification step across push and/or in-app bell channels.
+	"""Execute a Send Notification step across push, in-app bell and/or email channels.
 
 	Skips immediately with ``RESULT_SKIPPED_ALREADY_SENT`` when ``step.step_id``
 	is in ``ctx.already_sent_nodes`` (from a retried run). Acquires the standard
@@ -366,7 +366,7 @@ def send_notification(ctx, step) -> StepOutcome:
 
 	Returns:
 		StepOutcome: ``sent``, ``skipped: already sent``, ``skipped: no recipient``,
-			``skipped: push unavailable``, ``skipped: duplicate``, or ``error: ...``.
+			``skipped: push unavailable``, ``skipped: email unavailable``, ``skipped: duplicate``, or ``error: ...``.
 
 	Raises:
 		channels.SendRetry: Propagated from ``steps._send`` when lock guard is unavailable.
@@ -375,7 +375,8 @@ def send_notification(ctx, step) -> StepOutcome:
 		Acquires/releases deduplication cache locks, mutates ``ctx.entry["over_cap"]``
 		when recipients exceed ``NOTIFY_MAX_RECIPIENTS``, inserts Notification Log rows
 		and publishes realtime events (in-app), logs warnings/errors, and enqueues
-		Push Notification Log jobs (push).
+		Push Notification Log jobs (push), and queues one Email Queue row per recipient
+		through ``frappe.sendmail(now=False)`` (email).
 	"""
 	if g(step, "step_id") in (ctx.get("already_sent_nodes") or ()):
 		return RESULT_SKIPPED_ALREADY_SENT
