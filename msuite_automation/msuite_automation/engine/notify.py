@@ -6,7 +6,7 @@ import json
 import re
 
 import frappe
-from frappe.utils import cint
+from frappe.utils import cint, escape_html, get_url
 
 from msuite_automation.msuite_automation.constants import (
 	NOTIFY_APP,
@@ -14,11 +14,20 @@ from msuite_automation.msuite_automation.constants import (
 	NOTIFY_DEFAULT_CATEGORY,
 	NOTIFY_DEFAULT_PRIORITY,
 	NOTIFY_DEFAULT_ROUTE,
+	NOTIFY_EMAIL_BODY_NO_BODY_TEMPLATE,
+	NOTIFY_EMAIL_BODY_TEMPLATE,
+	NOTIFY_EMAIL_ERROR_LOG_TITLE,
+	NOTIFY_EMAIL_NO_ACCOUNT_LOG,
+	NOTIFY_EMAIL_ROUTE_LINK_LABEL,
+	NOTIFY_EMAIL_ROUTE_LINK_TEMPLATE,
+	NOTIFY_ERROR_EMAIL_FAILED,
 	NOTIFY_ERROR_EMPTY_TITLE,
+	NOTIFY_ERROR_IN_APP_FAILED,
 	NOTIFY_ERROR_INVALID_TEMPLATE,
 	NOTIFY_ERROR_NO_CHANNEL,
 	NOTIFY_ERROR_PUSH_FAILED,
 	NOTIFY_GUEST_USER,
+	NOTIFY_IN_APP_ERROR_LOG_TITLE,
 	NOTIFY_MAX_RECIPIENTS,
 	NOTIFY_MODE_ASSIGNEE,
 	NOTIFY_MODE_FIELD,
@@ -30,6 +39,7 @@ from msuite_automation.msuite_automation.constants import (
 	RESULT_SKIPPED_ALREADY_SENT,
 	RESULT_SKIPPED_NO_RECIPIENT,
 	RUN_ERROR_MAX,
+	SKIP_REASON_EMAIL_UNAVAILABLE,
 	SKIP_REASON_PUSH_UNAVAILABLE,
 	StepOutcome,
 	step_error,
@@ -284,6 +294,52 @@ def render_notify(step, doc) -> dict:
 	return {"title": title, "body": body, "route": route}
 
 
+def _has_outgoing_email_account(doctype: str | None = None) -> bool:
+	"""Check whether an outgoing Email Account or site mail configuration is available.
+
+	Args:
+		doctype: Optional reference DocType used to match an ``Append To`` account.
+
+	Returns:
+		bool: True when an outgoing email account is configured, else False.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Queries Frappe's cached Email Account lookup.
+	"""
+	from frappe.email.doctype.email_account.email_account import EmailAccount
+
+	return bool(EmailAccount.find_outgoing(match_by_doctype=doctype, _raise_error=False))
+
+
+def _build_email_message(title: str, body: str, route: str) -> str:
+	"""Build an HTML-escaped email message body with a link to the notification route.
+
+	Args:
+		title: Rendered notification title.
+		body: Rendered notification body.
+		route: Sanitized relative app route.
+
+	Returns:
+		str: HTML email message string with escaped title, body, and full route URL.
+
+	Raises:
+		None.
+
+	Side Effects:
+		None.
+	"""
+	escaped_title = escape_html(title or "")
+	escaped_body = escape_html(body or "")
+	escaped_url = escape_html(get_url(route or NOTIFY_DEFAULT_ROUTE))
+	link_html = NOTIFY_EMAIL_ROUTE_LINK_TEMPLATE.format(escaped_url, escape_html(NOTIFY_EMAIL_ROUTE_LINK_LABEL))
+	if escaped_body:
+		return NOTIFY_EMAIL_BODY_TEMPLATE.format(escaped_title, escaped_body, link_html)
+	return NOTIFY_EMAIL_BODY_NO_BODY_TEMPLATE.format(escaped_title, link_html)
+
+
 def send_notification(ctx, step) -> StepOutcome:
 	"""Execute a Send Notification step across push and/or in-app bell channels.
 
@@ -329,7 +385,8 @@ def send_notification(ctx, step) -> StepOutcome:
 
 	use_push = bool(cint(g(step, "notify_push", 0)))
 	use_in_app = bool(cint(g(step, "notify_in_app", 0)))
-	if not use_push and not use_in_app:
+	use_email = bool(cint(g(step, "notify_email", 0)))
+	if not use_push and not use_in_app and not use_email:
 		return step_error(NOTIFY_ERROR_NO_CHANNEL)
 
 	doc = ctx.doc
@@ -352,10 +409,12 @@ def send_notification(ctx, step) -> StepOutcome:
 	run_id = ctx.get("run") or ""
 	skip_reason: str | None = None
 	first_push_error: str | None = None
+	first_in_app_error: str | None = None
+	first_email_error: str | None = None
 
 	def _deliver() -> bool:
-		"""Deliver across enabled channels for up to NOTIFY_MAX_RECIPIENTS, tracking push failures."""
-		nonlocal skip_reason, first_push_error
+		"""Deliver across enabled channels for up to NOTIFY_MAX_RECIPIENTS, isolating failures per channel."""
+		nonlocal skip_reason, first_push_error, first_in_app_error, first_email_error
 		recipients = resolve_notify_recipients(step, doc)
 		if not recipients:
 			return False
@@ -371,33 +430,52 @@ def send_notification(ctx, step) -> StepOutcome:
 				f"Notify step {g(step, 'step_id')}: {over_cap} recipient(s) over cap ({NOTIFY_MAX_RECIPIENTS}) skipped"
 			)
 
-		# Every mode except Field on Record already returned enabled Users only, so skip the second lookup.
-		if not use_in_app:
-			enabled_users = set()
-		elif g(step, "notify_mode") == NOTIFY_MODE_FIELD:
-			enabled_users = _users_by_enabled(recipients, 1)
-		else:
-			enabled_users = {recipient.lower() for recipient in recipients}
+		user_emails: dict[str, str] = {}
+		if use_in_app or use_email:
+			for row in frappe.get_all(
+				"User",
+				filters={"name": ["in", recipients], "enabled": 1},
+				fields=["name", "email"],
+			):
+				user_emails[row.name.lower()] = (row.email or "").strip()
+
 		push_fn = None
 		if use_push and NOTIFY_APP in (frappe.get_installed_apps() or []):
 			from msuite_notification.services.queue import enqueue_push
 
 			push_fn = enqueue_push
 
+		email_enabled = use_email
+		if email_enabled and not _has_outgoing_email_account(doctype):
+			frappe.logger(LOGGER_NAME).warning(
+				NOTIFY_EMAIL_NO_ACCOUNT_LOG.format(g(step, "step_id"))
+			)
+			email_enabled = False
+			if not use_in_app and not use_push:
+				skip_reason = SKIP_REASON_EMAIL_UNAVAILABLE
+
+		email_message = _build_email_message(title, body, route) if email_enabled else ""
+		seen_emails: set[str] = set()
+
 		delivered = False
 		for recipient in recipients:
-			if use_in_app and recipient.lower() in enabled_users:
-				create_notification_log(
-					recipient=recipient,
-					subject=title,
-					doc_type=doctype,
-					doc_name=docname,
-					status=body,
-					route=None,
-					is_unread=True,
-					msuite_route=route,
-				)
-				delivered = True
+			if use_in_app and recipient.lower() in user_emails:
+				try:
+					create_notification_log(
+						recipient=recipient,
+						subject=title,
+						doc_type=doctype,
+						doc_name=docname,
+						status=body,
+						route=None,
+						is_unread=True,
+						msuite_route=route,
+					)
+					delivered = True
+				except Exception as err:
+					if first_in_app_error is None:
+						first_in_app_error = (str(err) or err.__class__.__name__)[:RUN_ERROR_MAX]
+					frappe.log_error(title=NOTIFY_IN_APP_ERROR_LOG_TITLE, message=frappe.get_traceback())
 
 			if use_push and push_fn is not None:
 				try:
@@ -420,9 +498,35 @@ def send_notification(ctx, step) -> StepOutcome:
 				else:
 					delivered = delivered or bool(log_names)
 
+			if email_enabled:
+				user_email = user_emails.get(recipient.lower(), "")
+				if user_email and user_email.lower() not in seen_emails:
+					seen_emails.add(user_email.lower())
+					try:
+						frappe.sendmail(
+							recipients=[user_email],
+							subject=title,
+							message=email_message,
+							reference_doctype=doctype,
+							reference_name=docname,
+							now=False,
+						)
+						delivered = True
+					except frappe.OutgoingEmailError:
+						frappe.logger(LOGGER_NAME).warning(
+							NOTIFY_EMAIL_NO_ACCOUNT_LOG.format(g(step, "step_id"))
+						)
+						email_enabled = False
+						if not use_in_app and not use_push:
+							skip_reason = SKIP_REASON_EMAIL_UNAVAILABLE
+					except Exception as err:
+						if first_email_error is None:
+							first_email_error = (str(err) or err.__class__.__name__)[:RUN_ERROR_MAX]
+						frappe.log_error(title=NOTIFY_EMAIL_ERROR_LOG_TITLE, message=frappe.get_traceback())
+
 		if delivered:
 			return True
-		if not use_in_app and use_push:
+		if not use_in_app and use_push and not skip_reason:
 			skip_reason = SKIP_REASON_PUSH_UNAVAILABLE
 		return False
 
@@ -430,6 +534,10 @@ def send_notification(ctx, step) -> StepOutcome:
 	if outcome == RESULT_SKIPPED_NO_RECIPIENT:
 		if first_push_error is not None:
 			return step_error(NOTIFY_ERROR_PUSH_FAILED.format(first_push_error))
+		if first_email_error is not None:
+			return step_error(NOTIFY_ERROR_EMAIL_FAILED.format(first_email_error))
+		if first_in_app_error is not None:
+			return step_error(NOTIFY_ERROR_IN_APP_FAILED.format(first_in_app_error))
 		if skip_reason:
 			return step_skipped(skip_reason)
 	return outcome

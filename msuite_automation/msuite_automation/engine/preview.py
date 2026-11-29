@@ -22,6 +22,7 @@ from msuite_automation.msuite_automation.constants import (
 	DOCSTATUS_SUBMITTED,
 	DOCUMENT_EVENT,
 	IF_ELSE,
+	NOTIFY_PREVIEW_CHANNEL_EMAIL,
 	NOTIFY_PREVIEW_CHANNEL_IN_APP,
 	NOTIFY_PREVIEW_CHANNEL_PUSH,
 	PREVIEW_ERROR_MAX,
@@ -296,6 +297,7 @@ def _preview_notify(step, doc) -> dict:
 		for flag, label in (
 			(cint(g(step, "notify_push", 0)), NOTIFY_PREVIEW_CHANNEL_PUSH),
 			(cint(g(step, "notify_in_app", 0)), NOTIFY_PREVIEW_CHANNEL_IN_APP),
+			(cint(g(step, "notify_email", 0)), NOTIFY_PREVIEW_CHANNEL_EMAIL),
 		)
 		if flag
 	]

@@ -105,6 +105,7 @@ SKIP_REASON_NO_CONSENT_RECORD = "no consent record"
 SKIP_REASON_TEMPLATES_DISABLED = "templates disabled"
 SKIP_REASON_ALREADY_IN_LIST = "already in list"
 SKIP_REASON_PUSH_UNAVAILABLE = "push unavailable"
+SKIP_REASON_EMAIL_UNAVAILABLE = "email unavailable"
 
 RECIPIENT_SKIP_REASONS = (
 	SKIP_REASON_NO_RECIPIENT,
@@ -301,12 +302,22 @@ NOTIFY_MODES = (
 	NOTIFY_MODE_ASSIGNEE,
 	NOTIFY_MODE_FIELD,
 )
-NOTIFY_ERROR_NO_CHANNEL = "Select at least one notification channel (push or in-app)"
+NOTIFY_ERROR_NO_CHANNEL = "Select at least one notification channel (push, in-app, or email)"
 NOTIFY_ERROR_EMPTY_TITLE = "Notification title cannot be empty"
 NOTIFY_ERROR_INVALID_TEMPLATE = "Invalid template in {0}: {1}"
 NOTIFY_CHANNEL_LABEL = "Notify"
 NOTIFY_PREVIEW_CHANNEL_PUSH = "push"
 NOTIFY_PREVIEW_CHANNEL_IN_APP = "in_app"
+NOTIFY_PREVIEW_CHANNEL_EMAIL = "email"
 NOTIFY_PUSH_ERROR_LOG_TITLE = "Notify step push enqueue failed"
 NOTIFY_ERROR_PUSH_FAILED = "push failed: {0}"
+NOTIFY_IN_APP_ERROR_LOG_TITLE = "Notify step in-app notification failed"
+NOTIFY_ERROR_IN_APP_FAILED = "in-app failed: {0}"
+NOTIFY_EMAIL_ERROR_LOG_TITLE = "Notify step email send failed"
+NOTIFY_ERROR_EMAIL_FAILED = "email failed: {0}"
+NOTIFY_EMAIL_NO_ACCOUNT_LOG = "Notify step {0}: no outgoing Email Account configured; skipping email delivery"
+NOTIFY_EMAIL_ROUTE_LINK_LABEL = "View record"
+NOTIFY_EMAIL_ROUTE_LINK_TEMPLATE = '<p><a href="{0}">{1}</a></p>'
+NOTIFY_EMAIL_BODY_TEMPLATE = "<h3>{0}</h3><p>{1}</p>{2}"
+NOTIFY_EMAIL_BODY_NO_BODY_TEMPLATE = "<h3>{0}</h3>{1}"
 NOTIFY_MAX_RECIPIENTS = 500

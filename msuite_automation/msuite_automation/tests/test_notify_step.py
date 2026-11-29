@@ -41,6 +41,8 @@ from msuite_automation.msuite_automation.engine import channels, executor, notif
 
 PUSH_PATH = "msuite_notification.services.queue.enqueue_push"
 IN_APP_PATH = "msuite_core.services.notifications.create_notification_log"
+SENDMAIL_PATH = "frappe.sendmail"
+OUTGOING_ACCOUNT_PATH = "frappe.email.doctype.email_account.email_account.EmailAccount.find_outgoing"
 ROLE_PREFIX = "ZZ Notify Role"
 USER_DOMAIN = "zznotify.example.com"
 AUTO_TITLE = "ZZ notify test"
@@ -1461,3 +1463,258 @@ class TestNotifyStep(unittest.TestCase):
 		mock_push.assert_called_once()
 		mock_log_error.assert_called_once()
 		mock_in_app.assert_not_called()
+
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	@patch(IN_APP_PATH)
+	@patch(PUSH_PATH)
+	def test_email_sent_per_mode(self, mock_push, mock_in_app, mock_sendmail, _mock_acct):
+		"""Verify notify_email sends one email per resolved recipient across all five modes."""
+		role = _ensure_role(f"{ROLE_PREFIX} Email")
+		u_role = _ensure_user("email_role", enabled=1, roles=[role])
+		u_spec = _ensure_user("email_spec", enabled=1)
+		u_owner = _ensure_user("email_owner", enabled=1)
+		u_assign = _ensure_user("email_assign", enabled=1)
+		u_field = _ensure_user("email_field", enabled=1)
+
+		todo_assign = _make_todo(owner=u_owner)
+		_make_todo(reference_type="ToDo", reference_name=todo_assign.name, allocated_to=u_assign, status="Open")
+
+		cases = (
+			("role", _step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_ROLE, notify_role=role), frappe._dict(doctype="ToDo", name="T-EM-ROLE", description="d"), u_role),
+			("specific", _step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_SPECIFIC_USERS, notify_users=json.dumps([u_spec])), frappe._dict(doctype="ToDo", name="T-EM-SPEC", description="d"), u_spec),
+			("owner", _step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_RECORD_OWNER), frappe._dict(doctype="ToDo", name="T-EM-OWN", description="d", owner=u_owner), u_owner),
+			("assignee", _step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_ASSIGNEE), todo_assign, u_assign),
+			("field", _step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_FIELD, notify_field="custom_recipients"), frappe._dict(doctype="ToDo", name="T-EM-FLD", description="d", custom_recipients=u_field), u_field),
+		)
+
+		for label, step, doc, expected_email in cases:
+			with self.subTest(mode=label):
+				mock_sendmail.reset_mock()
+				ctx = _ctx(step, doc, value=f"v-em-{label}")
+				self._track_lock(ctx, step)
+				res = steps.execute(ctx, step)
+				self.assertEqual(res, RESULT_SENT)
+				mock_sendmail.assert_called_once()
+				kw = mock_sendmail.call_args.kwargs
+				self.assertEqual(kw["recipients"], [expected_email])
+				self.assertEqual(kw["subject"], f"Alert: {doc.name}")
+				self.assertEqual(kw["reference_doctype"], doc.doctype)
+				self.assertEqual(kw["reference_name"], doc.name)
+				self.assertFalse(kw["now"])
+				self.assertIn(f"/todos/{doc.name}", kw["message"])
+
+		mock_push.assert_not_called()
+		mock_in_app.assert_not_called()
+
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	@patch(IN_APP_PATH)
+	@patch(PUSH_PATH, return_value=["PNL-OFF"])
+	def test_notify_email_off_sends_no_email(self, mock_push, mock_in_app, mock_sendmail, _mock_acct):
+		"""Verify notify_email=0 does not call frappe.sendmail."""
+		u1 = _ensure_user("email_off", enabled=1)
+		step = _step(notify_push=1, notify_in_app=1, notify_email=0, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-EM-OFF", description="d")
+		ctx = _ctx(step, doc, value="v-em-off")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		mock_sendmail.assert_not_called()
+		mock_push.assert_called_once()
+		mock_in_app.assert_called_once()
+
+	@patch("frappe.log_error")
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	@patch(IN_APP_PATH)
+	@patch(PUSH_PATH, side_effect=RuntimeError("push down"))
+	def test_push_failure_does_not_stop_email(self, mock_push, mock_in_app, mock_sendmail, _mock_acct, mock_log_error):
+		"""Verify push exception does not block email delivery."""
+		u1 = _ensure_user("push_fail_em_ok", enabled=1)
+		step = _step(notify_push=1, notify_in_app=0, notify_email=1, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-PUSH-FAIL-EM", description="d")
+		ctx = _ctx(step, doc, value="v-push-fail-em")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		mock_push.assert_called_once()
+		mock_log_error.assert_called_once()
+		mock_sendmail.assert_called_once()
+		self.assertEqual(mock_sendmail.call_args.kwargs["recipients"], [u1])
+		mock_in_app.assert_not_called()
+
+	@patch("frappe.log_error")
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH, side_effect=RuntimeError("smtp down"))
+	@patch(IN_APP_PATH)
+	@patch(PUSH_PATH, return_value=["PNL-EM-FAIL"])
+	def test_email_failure_does_not_stop_bell_or_push(self, mock_push, mock_in_app, mock_sendmail, _mock_acct, mock_log_error):
+		"""Verify sendmail exception does not block bell or push delivery."""
+		u1 = _ensure_user("em_fail_others_ok", enabled=1)
+		step = _step(notify_push=1, notify_in_app=1, notify_email=1, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-EM-FAIL-OK", description="d")
+		ctx = _ctx(step, doc, value="v-em-fail-ok")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		mock_sendmail.assert_called_once()
+		mock_log_error.assert_called_once()
+		mock_in_app.assert_called_once()
+		mock_push.assert_called_once()
+
+	@patch("frappe.log_error")
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH, side_effect=RuntimeError("smtp down"))
+	def test_email_only_failure_returns_step_error(self, mock_sendmail, _mock_acct, mock_log_error):
+		"""Verify email-only step returns step_error when sendmail raises."""
+		u1 = _ensure_user("em_only_fail", enabled=1)
+		step = _step(notify_push=0, notify_in_app=0, notify_email=1, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-EM-ONLY-ERR", description="d")
+		ctx = _ctx(step, doc, value="v-em-only-err")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res.outcome_status, STEP_STATUS_ERROR)
+		self.assertIn("smtp down", res.reason)
+		mock_sendmail.assert_called_once()
+		mock_log_error.assert_called_once()
+
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	def test_email_skips_duplicate_disabled_and_no_email_users(self, mock_sendmail, _mock_acct):
+		"""Verify duplicate, disabled, and no-email users are skipped for email delivery."""
+		u_ok = _ensure_user("em_ok", enabled=1)
+		u_disabled = _ensure_user("em_disabled", enabled=0)
+		u_no_email = _ensure_user("em_no_email", enabled=1)
+		frappe.db.set_value("User", u_no_email, "email", "")
+
+		step = _step(
+			notify_push=0,
+			notify_in_app=0,
+			notify_email=1,
+			notify_mode=NOTIFY_MODE_SPECIFIC_USERS,
+			notify_users=json.dumps([u_ok, u_disabled, u_no_email, u_ok]),
+		)
+		doc = frappe._dict(doctype="ToDo", name="T-EM-SKIP", description="d")
+		ctx = _ctx(step, doc, value="v-em-skip")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		mock_sendmail.assert_called_once()
+		self.assertEqual(mock_sendmail.call_args.kwargs["recipients"], [u_ok])
+
+	@patch("frappe.publish_realtime")
+	@patch("frappe.enqueue")
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	def test_email_rerun_does_not_double_send(self, mock_sendmail, _mock_acct, _mock_enqueue, _mock_realtime):
+		"""Verify retrying a failed run skips an already-sent email Notify step."""
+		frappe.set_user("Administrator")
+		u1 = _ensure_user("em_retry", enabled=1)
+		todo = _make_todo(owner=u1)
+		auto_name = _make_automation(
+			[
+				dict(_step(step_id="n1", notify_push=0, notify_in_app=0, notify_email=1, notify_users=json.dumps([u1]), notify_title="ZZ notify email retry {{ doc.name }}")),
+				{"step_id": "u1", "step_type": UPDATE_FIELD, "update_field": "status", "update_value": "Closed"},
+			],
+			[("t1", "", "n1"), ("n1", "", "u1")],
+			send_frequency="Every time",
+		)
+
+		try:
+			with patch.object(steps, "_save_field", side_effect=frappe.ValidationError("bad value")):
+				run1 = executor.run_automation(auto_name, "t1", "ToDo", todo.name)
+
+			self.assertEqual(frappe.db.get_value(RUN_DOCTYPE, run1, "status"), RUN_STATUS_FAILED)
+			self.assertEqual(mock_sendmail.call_count, 1)
+
+			res2 = api.retry_run(run1)
+			executor.deliver_outbox(res2["name"])
+			self.assertEqual(mock_sendmail.call_count, 1)
+		finally:
+			self._cleanup()
+			frappe.db.commit()
+
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=True)
+	@patch(SENDMAIL_PATH)
+	def test_email_html_escapes_title_and_body(self, mock_sendmail, _mock_acct):
+		"""Verify title and body are HTML-escaped in the email message."""
+		u1 = _ensure_user("em_xss", enabled=1)
+		step = _step(
+			notify_push=0,
+			notify_in_app=0,
+			notify_email=1,
+			notify_users=json.dumps([u1]),
+			notify_title="<script>alert(1)</script>",
+			notify_body='<img src=x onerror="alert(2)"> & <b>bold</b>',
+		)
+		doc = frappe._dict(doctype="ToDo", name="T-EM-XSS", description="d")
+		ctx = _ctx(step, doc, value="v-em-xss")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res, RESULT_SENT)
+		msg = mock_sendmail.call_args.kwargs["message"]
+		self.assertNotIn("<script>", msg)
+		self.assertNotIn("<img", msg)
+		self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", msg)
+		self.assertIn("&lt;img", msg)
+
+	@patch("frappe.logger")
+	@patch(OUTGOING_ACCOUNT_PATH, return_value=None)
+	@patch(SENDMAIL_PATH)
+	def test_email_no_outgoing_account_skips_with_log_no_error(self, mock_sendmail, _mock_acct, mock_logger):
+		"""Verify missing outgoing Email Account skips email-only step with a log warning and no error."""
+		u1 = _ensure_user("em_no_acct", enabled=1)
+		step = _step(notify_push=0, notify_in_app=0, notify_email=1, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-EM-NO-ACCT", description="d")
+		ctx = _ctx(step, doc, value="v-em-no-acct")
+		self._track_lock(ctx, step)
+
+		res = steps.execute(ctx, step)
+		self.assertEqual(res.outcome_status, STEP_STATUS_SKIPPED)
+		self.assertEqual(res.reason, constants.SKIP_REASON_EMAIL_UNAVAILABLE)
+		mock_sendmail.assert_not_called()
+		mock_logger.return_value.warning.assert_called()
+
+	def test_email_only_step_valid_and_no_channel_errors(self):
+		"""Verify email-only Notify step passes validation while no-channel step still errors."""
+		auto = frappe.get_doc(
+			{
+				"doctype": "Messaging Automation",
+				"title": AUTO_TITLE,
+				"disabled": 1,
+				"triggers": [{"trigger_id": "t1", "trigger_type": "Document Event", "reference_doctype": "ToDo", "doc_event": "After Save"}],
+				"steps": [dict(_step(notify_push=0, notify_in_app=0, notify_email=1, notify_mode=NOTIFY_MODE_RECORD_OWNER))],
+				"edges": [{"source_id": "t1", "source_handle": "", "target_id": "n1"}],
+			}
+		)
+		auto.flags.ignore_plan_gate = True
+		auto.insert(ignore_permissions=True)
+
+		bad = frappe.get_doc(
+			{
+				"doctype": "Messaging Automation",
+				"title": AUTO_TITLE,
+				"disabled": 1,
+				"triggers": [{"trigger_id": "t1", "trigger_type": "Document Event", "reference_doctype": "ToDo", "doc_event": "After Save"}],
+				"steps": [dict(_step(notify_push=0, notify_in_app=0, notify_email=0, notify_mode=NOTIFY_MODE_RECORD_OWNER))],
+				"edges": [{"source_id": "t1", "source_handle": "", "target_id": "n1"}],
+			}
+		)
+		bad.flags.ignore_plan_gate = True
+		with self.assertRaisesRegex(frappe.ValidationError, r"Step n1:.*channel"):
+			bad.insert(ignore_permissions=True)
+
+	def test_preview_includes_email_channel(self):
+		"""Verify dry-run preview includes email channel label when notify_email is enabled."""
+		u1 = _ensure_user("em_prev", enabled=1)
+		step = _step(notify_push=0, notify_in_app=1, notify_email=1, notify_users=json.dumps([u1]))
+		doc = frappe._dict(doctype="ToDo", name="T-EM-PREV", description="d")
+		out = preview._preview_notify(step, doc)
+		self.assertEqual(out["channels"], [constants.NOTIFY_PREVIEW_CHANNEL_IN_APP, constants.NOTIFY_PREVIEW_CHANNEL_EMAIL])
