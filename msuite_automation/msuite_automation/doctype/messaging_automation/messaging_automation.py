@@ -203,7 +203,11 @@ class MessagingAutomation(Document):
 		Side Effects:
 			None.
 		"""
-		if not frappe.utils.cint(st.notify_push) and not frappe.utils.cint(st.notify_in_app):
+		if (
+			not frappe.utils.cint(st.notify_push)
+			and not frappe.utils.cint(st.notify_in_app)
+			and not frappe.utils.cint(st.notify_email)
+		):
 			frappe.throw(_("{0}: {1}").format(what, NOTIFY_ERROR_NO_CHANNEL))
 		mode = st.notify_mode
 		if mode not in NOTIFY_MODES:
