@@ -513,6 +513,20 @@ def render_sms(automation, step, doc) -> dict | None:
 
 
 def send_sms(automation, step, doc) -> bool:
+	"""Send an SMS step after authorizing the configured SMS Account for the automation owner.
+
+	Args:
+		automation: Messaging Automation document or dict.
+		step: Automation Step document or dict (may override ``sms_account``).
+		doc: Trigger document or dict.
+
+	Returns:
+		bool: True when the SMS provider reports success, False otherwise.
+
+	Raises:
+		RecipientOptedOut: When the resolved recipient has opted out of SMS.
+		frappe.PermissionError: When the automation owner lacks read permission on the SMS Account.
+	"""
 	auto_name = _get(automation, "name", "Automation")
 	msg = render_sms(automation, step, doc)
 	if not msg:
@@ -520,7 +534,13 @@ def send_sms(automation, step, doc) -> bool:
 		return False
 	if is_opted_out("SMS", msg["to"]):
 		raise RecipientOptedOut(msg["to"])
-	result = _require_channel_app("SMS").send_single(_get(automation, "sms_account"), msg["to"], msg["message"])
+	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
+	owner = _get(automation, "owner")
+	if account_name and "msuite_sms" in frappe.get_installed_apps():
+		from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account
+
+		authorize_account(account_name, user=owner)
+	result = _require_channel_app("SMS").send_single(account_name, msg["to"], msg["message"])
 	if not getattr(result, "ok", False):
 		frappe.log_error(
 			title=f"Workflow {auto_name}: SMS send failed",

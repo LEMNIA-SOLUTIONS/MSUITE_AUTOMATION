@@ -151,12 +151,41 @@ def run_batch(name, trigger_id, doctype, docnames) -> None:
 			frappe.db.commit()
 
 
-def _load_doc(doctype, docname, doc_dict):
+class _OwnerCannotReadTarget(Exception):
+	"""Raised internally when the automation owner lacks read permission on the target doc."""
+
+
+def _owner_can_read_target(doctype: str, doc, owner: str | None) -> bool:
+	"""Return True when ``owner`` has read permission on ``doc`` (or no owner is set)."""
+	if not owner:
+		return True
+	return bool(frappe.has_permission(doctype, "read", doc=doc, user=owner))
+
+
+def _load_doc(doctype, docname, doc_dict, owner: str | None = None):
+	"""Load the target document and verify ``owner`` has read permission on it.
+
+	Args:
+		doctype: Target DocType name.
+		docname: Target document name.
+		doc_dict: Optional serialized document snapshot.
+		owner: Automation owner user email for row-level read permission checks.
+
+	Returns:
+		Document | None: The loaded document, or None if it does not exist.
+
+	Raises:
+		_OwnerCannotReadTarget: When ``owner`` is set and lacks read permission on the doc.
+	"""
 	if doc_dict:
-		return frappe.get_doc(doc_dict)
-	if not frappe.db.exists(doctype, docname):
+		doc = frappe.get_doc(doc_dict)
+	elif not frappe.db.exists(doctype, docname):
 		return None
-	return frappe.get_doc(doctype, docname)
+	else:
+		doc = frappe.get_doc(doctype, docname)
+	if owner and not _owner_can_read_target(doctype, doc, owner):
+		raise _OwnerCannotReadTarget()
+	return doc
 
 
 def _already_ran(automation_name, send_frequency, doctype, docname) -> bool:
@@ -572,8 +601,38 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 		if automation.disabled:
 			return None
 		trigger = trigger_row(automation, trigger_id, doctype)
-		doc = _load_doc(doctype, docname, doc_dict)
-		if trigger is None or doc is None or (not skip_checks and not _passes(automation, trigger, doc)):
+		if trigger is None:
+			return None
+		try:
+			doc = _load_doc(doctype, docname, doc_dict, owner=automation.owner)
+		except _OwnerCannotReadTarget:
+			frappe.logger(LOGGER_NAME).warning(
+				f"run_automation: owner {automation.owner} cannot read {doctype} {docname}; skipping {name}"
+			)
+			skipped_run = frappe.get_doc(
+				{
+					"doctype": RUN_DOCTYPE,
+					"automation": name,
+					"trigger_id": trigger.trigger_id,
+					"status": "Skipped",
+					"reference_doctype": doctype,
+					"reference_name": docname,
+					"log": json.dumps(
+						[
+							{
+								"step_id": trigger.trigger_id,
+								"step_type": "Trigger",
+								"result": "skipped",
+								"reason": "owner_cannot_read_target",
+								"at": str(now_datetime()),
+							}
+						]
+					),
+				}
+			)
+			skipped_run.insert(ignore_permissions=True, ignore_links=True)
+			return skipped_run.name
+		if doc is None or (not skip_checks and not _passes(automation, trigger, doc)):
 			return None
 		ref_name = docname or getattr(doc, "name", None)
 		if not skip_checks and _already_ran(name, automation.send_frequency, doctype, ref_name):
