@@ -13,7 +13,7 @@ from frappe.permissions import add_user_permission
 from frappe.tests import IntegrationTestCase
 
 from msuite_automation.msuite_automation.api import automations as api
-from msuite_automation.msuite_automation.engine import executor, notify
+from msuite_automation.msuite_automation.engine import channels, executor, notify
 from msuite_core.services.permissions.roles import WA_USER
 
 SALES_USER = "Sales User"
@@ -198,3 +198,115 @@ class TestAutomationRowAccess(IntegrationTestCase):
 			frappe.set_user("Administrator")
 			ps.delete(ignore_permissions=True)
 			frappe.clear_cache(doctype="CRM Lead")
+
+	def test_send_sms_authorizes_before_render_and_opt_out(self):
+		"""send_sms checks SMS Account permission before rendering or checking opt-out."""
+		uid = frappe.generate_hash(length=8)
+		frappe.set_user("Administrator")
+		sms_acc = frappe.get_doc(
+			{
+				"doctype": "SMS Account",
+				"account_name": f"Order Auth SMS {uid}",
+				"gateway": "Twilio",
+				"status": "Active",
+				"is_default_outgoing": 0,
+			}
+		).insert(ignore_permissions=True)
+		try:
+			automation = frappe._dict(
+				name=f"MA-SMS-{uid}",
+				owner=self.editor_scoped_crm,
+				sms_account=sms_acc.name,
+				phone_field="mobile_no",
+			)
+			step = frappe._dict(step_id="s1", step_type="Send SMS", sms_message="Hi {{ doc.first_name }}")
+			with (
+				patch.object(channels, "render_sms", wraps=channels.render_sms) as spy_render,
+				patch.object(channels, "is_opted_out", return_value=True) as spy_opt_out,
+			):
+				with self.assertRaises(frappe.PermissionError):
+					channels.send_sms(automation, step, self.lead_allowed)
+				spy_render.assert_not_called()
+				spy_opt_out.assert_not_called()
+		finally:
+			frappe.set_user("Administrator")
+			if frappe.db.exists("SMS Account", sms_acc.name):
+				frappe.delete_doc("SMS Account", sms_acc.name, force=True, ignore_permissions=True)
+
+	def test_render_sms_and_render_email_redact_permlevel_1_fields(self):
+		"""render_sms and render_email omit permlevel-1 fields when automation owner lacks access."""
+		frappe.set_user("Administrator")
+		ps_email = frappe.get_doc(
+			{
+				"doctype": "Property Setter",
+				"doctype_or_field": "DocField",
+				"doc_type": "CRM Lead",
+				"field_name": "email",
+				"property": "permlevel",
+				"property_type": "Int",
+				"value": "1",
+			}
+		).insert(ignore_permissions=True)
+		frappe.clear_cache(doctype="CRM Lead")
+		try:
+			automation = frappe._dict(
+				name="MA-REDACT",
+				owner=self.editor_scoped_crm,
+				phone_field="mobile_no",
+				email_field="first_name",
+			)
+			lead_doc = frappe.get_doc("CRM Lead", self.lead_allowed.name)
+			sms_msg = channels.render_sms(
+				automation,
+				frappe._dict(sms_message="Lead {{ doc.first_name }} Email={{ doc.email }}"),
+				lead_doc,
+			)
+			self.assertIn(sms_msg["message"], ("Lead AllowedLead Email=", "Lead AllowedLead Email=None"))
+			self.assertNotIn("allowed-secret@example.com", sms_msg["message"])
+
+			email_msg = channels.render_email(
+				automation,
+				frappe._dict(
+					email_subject="Subject {{ doc.email }}",
+					email_body="Lead {{ doc.first_name }} Email={{ doc.email }}",
+				),
+				lead_doc,
+			)
+			self.assertIn(email_msg["subject"], ("Subject ", "Subject None"))
+			self.assertIn(email_msg["message"], ("Lead AllowedLead Email=", "Lead AllowedLead Email=None"))
+			self.assertNotIn("allowed-secret@example.com", email_msg["subject"])
+			self.assertNotIn("allowed-secret@example.com", email_msg["message"])
+		finally:
+			frappe.set_user("Administrator")
+			ps_email.delete(ignore_permissions=True)
+			frappe.clear_cache(doctype="CRM Lead")
+
+	def test_send_notification_snapshots_doc_once(self):
+		"""send_notification calls _readable_doc_snapshot only once per notification render."""
+		uid = frappe.generate_hash(length=8)
+		ctx = frappe._dict(
+			automation=frappe._dict(name=f"MA-NOTIFY-{uid}", owner=self.editor_scoped_crm),
+			doc=self.lead_allowed,
+			value="",
+			discriminator="",
+			run=f"RUN-{uid}",
+			entry={},
+		)
+		step = frappe._dict(
+			step_id="s1",
+			step_type="Send Notification",
+			notify_in_app=1,
+			notify_push=0,
+			notify_email=0,
+			notify_mode="Specific Users",
+			notify_users=json.dumps([self.editor_scoped_crm]),
+			notify_title="Lead {{ doc.first_name }}",
+			notify_body="Body {{ doc.first_name }}",
+		)
+		with (
+			patch.object(notify, "_readable_doc_snapshot", wraps=notify._readable_doc_snapshot) as spy_snapshot,
+			patch("msuite_core.services.notifications.create_notification_log"),
+		):
+			outcome = notify.send_notification(ctx, step)
+		self.assertEqual(outcome, "sent")
+		self.assertEqual(spy_snapshot.call_count, 1)

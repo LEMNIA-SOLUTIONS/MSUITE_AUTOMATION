@@ -471,13 +471,28 @@ def send_whatsapp(automation, step, doc, phone=None) -> str | bool:
 
 
 def render_email(automation, step, doc) -> dict | None:
-	recipient = resolve_email(automation, doc)
+	"""Render email recipient, subject, and body using a permlevel-redacted document snapshot.
+
+	Args:
+		automation: Messaging Automation document or dict.
+		step: Automation Step document or dict.
+		doc: Trigger document or dict.
+
+	Returns:
+		dict | None: Rendered ``{"to", "subject", "message"}`` dict, or None if no recipient email.
+	"""
+	from msuite_automation.msuite_automation.engine.notify import _readable_doc_snapshot
+
+	snapshot = _readable_doc_snapshot(doc, owner=_get(automation, "owner"))
+	recipient = resolve_email(automation, snapshot)
 	if not recipient:
 		return None
-	context = _render_context(doc, _doc_data(doc))
-	return {"to": recipient,
+	context = _render_context(snapshot, snapshot)
+	return {
+		"to": recipient,
 		"subject": frappe.render_template(_get(step, "email_subject", "") or "", context),
-		"message": frappe.render_template(_get(step, "email_body", "") or "", context)}
+		"message": frappe.render_template(_get(step, "email_body", "") or "", context),
+	}
 
 
 def send_email(automation, step, doc) -> bool:
@@ -505,15 +520,28 @@ def send_email(automation, step, doc) -> bool:
 
 
 def render_sms(automation, step, doc) -> dict | None:
-	phone_number = resolve_phone(automation, doc)
+	"""Render SMS recipient and body using a permlevel-redacted document snapshot.
+
+	Args:
+		automation: Messaging Automation document or dict.
+		step: Automation Step document or dict.
+		doc: Trigger document or dict.
+
+	Returns:
+		dict | None: Rendered ``{"to", "message"}`` dict, or None if no recipient phone.
+	"""
+	from msuite_automation.msuite_automation.engine.notify import _readable_doc_snapshot
+
+	snapshot = _readable_doc_snapshot(doc, owner=_get(automation, "owner"))
+	phone_number = resolve_phone(automation, snapshot)
 	if not phone_number:
 		return None
-	context = _render_context(doc, _doc_data(doc))
+	context = _render_context(snapshot, snapshot)
 	return {"to": format_number(phone_number), "message": frappe.render_template(_get(step, "sms_message", "") or "", context)}
 
 
 def send_sms(automation, step, doc) -> bool:
-	"""Send an SMS step after authorizing the configured SMS Account for the automation owner.
+	"""Send an SMS step after authorizing the named or default SMS Account for the automation owner.
 
 	Args:
 		automation: Messaging Automation document or dict.
@@ -528,19 +556,27 @@ def send_sms(automation, step, doc) -> bool:
 		frappe.PermissionError: When the automation owner lacks read permission on the SMS Account.
 	"""
 	auto_name = _get(automation, "name", "Automation")
+	owner = _get(automation, "owner")
+	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
+	if "msuite_sms" in frappe.get_installed_apps():
+		from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
+
+		account_name = account_name or get_default_account()
+		if account_name:
+			authorize_account(account_name, user=owner)
+		elif not frappe.has_permission("SMS Account", "read", user=owner):
+			frappe.throw(
+				frappe._("You do not have permission to access this SMS Account."),
+				frappe.PermissionError,
+			)
+
 	msg = render_sms(automation, step, doc)
 	if not msg:
 		frappe.logger(LOGGER_NAME).warning(f"Workflow {auto_name}: no phone number for SMS send, skipping")
 		return False
 	if is_opted_out("SMS", msg["to"]):
 		raise RecipientOptedOut(msg["to"])
-	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
-	owner = _get(automation, "owner")
-	if account_name and "msuite_sms" in frappe.get_installed_apps():
-		from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account
-
-		authorize_account(account_name, user=owner)
-	result = _require_channel_app("SMS").send_single(account_name, msg["to"], msg["message"])
+	result = _require_channel_app("SMS").send_single(account_name, msg["to"], msg["message"], user=owner)
 	if not getattr(result, "ok", False):
 		frappe.log_error(
 			title=f"Workflow {auto_name}: SMS send failed",

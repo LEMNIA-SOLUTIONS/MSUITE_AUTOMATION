@@ -116,7 +116,7 @@ class MessagingAutomation(Document):
 				frappe.throw(_("Trigger {0}: Frequency is required").format(label))
 
 	def _validate_access_permissions(self):
-		"""Ensure the active user can read every referenced DocType/record and configured SMS Account."""
+		"""Ensure the active user can read every referenced DocType/record and configured or default SMS Account."""
 		for t in self.triggers:
 			ref_dt = getattr(t, "reference_doctype", None)
 			if ref_dt:
@@ -134,10 +134,21 @@ class MessagingAutomation(Document):
 
 		accounts = [self.sms_account] if getattr(self, "sms_account", None) else []
 		accounts.extend(s.sms_account for s in (self.steps or []) if getattr(s, "sms_account", None))
-		if accounts and "msuite_sms" in frappe.get_installed_apps():
-			from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account
+		has_unnamed_sms_step = any(
+			getattr(s, "step_type", None) == "Send SMS"
+			and not getattr(s, "sms_account", None)
+			and not getattr(self, "sms_account", None)
+			for s in (self.steps or [])
+		)
+		if (accounts or has_unnamed_sms_step) and "msuite_sms" in frappe.get_installed_apps():
+			from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
 
-			for acc in accounts:
+			if has_unnamed_sms_step:
+				default_account = get_default_account()
+				if default_account:
+					accounts.append(default_account)
+
+			for acc in dict.fromkeys(accounts):
 				authorize_account(acc, user=frappe.session.user)
 
 	def _schedule_issues(self) -> list[str]:

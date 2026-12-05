@@ -423,7 +423,7 @@ def send_notification(ctx, step) -> StepOutcome:
 	doc = ctx.doc
 	owner = getattr(getattr(ctx, "automation", None), "owner", None)
 	try:
-		rendered = render_notify(step, _readable_doc_snapshot(doc, owner=owner))
+		rendered = render_notify(step, doc, owner=owner)
 	except frappe.ValidationError as err:
 		return step_error(str(err))
 
