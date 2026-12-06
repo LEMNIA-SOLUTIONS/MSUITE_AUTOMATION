@@ -14,7 +14,7 @@ from frappe.tests import IntegrationTestCase
 
 from msuite_automation.msuite_automation.api import automations as api
 from msuite_automation.msuite_automation.engine import channels, executor, notify
-from msuite_core.services.permissions.roles import WA_USER
+from msuite_core.services.permissions.roles import WA_MANAGER
 
 SALES_USER = "Sales User"
 
@@ -48,8 +48,8 @@ class TestAutomationRowAccess(IntegrationTestCase):
 		cls.created_users = []
 		cls.created_docs = []
 
-		cls.editor_no_crm = _make_user("auto-no-crm@example.com", [WA_USER])
-		cls.editor_scoped_crm = _make_user("auto-scoped-crm@example.com", [WA_USER, SALES_USER])
+		cls.editor_no_crm = _make_user("auto-no-crm@example.com", [WA_MANAGER])
+		cls.editor_scoped_crm = _make_user("auto-scoped-crm@example.com", [WA_MANAGER, SALES_USER])
 		cls.created_users.extend([cls.editor_no_crm, cls.editor_scoped_crm])
 
 		cls.lead_allowed = frappe.get_doc(

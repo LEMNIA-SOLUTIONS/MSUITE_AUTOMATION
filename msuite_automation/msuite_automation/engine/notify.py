@@ -272,9 +272,12 @@ def _readable_doc_snapshot(doc, owner: str | None = None) -> dict:
 		return raw
 	meta = frappe.get_meta(doctype)
 	if owner:
-		if owner == "Administrator" or "System Manager" in frappe.get_roles(owner):
+		from msuite_core.services.permissions.roles import ADMIN, SYSTEM_MANAGER
+
+		owner_roles = set(frappe.get_roles(owner))
+		if owner == "Administrator" or SYSTEM_MANAGER in owner_roles or ADMIN in owner_roles:
 			return raw
-		roles = set(frappe.get_roles(owner))
+		roles = owner_roles
 		allowed_levels = {p.permlevel or 0 for p in meta.permissions if p.role in roles and p.read}
 		for df in meta.fields:
 			if (df.permlevel or 0) not in allowed_levels and df.fieldname in raw:
