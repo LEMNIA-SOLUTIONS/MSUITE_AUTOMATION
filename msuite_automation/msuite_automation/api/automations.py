@@ -8,12 +8,17 @@ import frappe
 from frappe import _
 
 from msuite_core.constants import (
+	API_SEARCH_RATE_LIMIT_PER_MINUTE_CONF,
+	API_SEARCH_RATE_LIMIT_PER_MINUTE_DEFAULT,
 	IG_CONSENT_IMAGE_SOURCE_POST,
 	MESSENGER_BUTTON_TITLE_MAX,
 	MESSENGER_TEMPLATE_SUBTITLE_MAX,
 	MESSENGER_TEMPLATE_TITLE_MAX,
 )
+from msuite_core.utils.pagination import clamp_page_length
+from msuite_core.utils.throttle import rate_limited
 from msuite_automation.msuite_automation.constants import (
+	AUTOMATIONS_DEFAULT_PAGE_LENGTH,
 	IG_CONSENT_DEFAULT_EXPIRY_DAYS,
 	IG_CONSENT_MIN_EXPIRY_DAYS,
 )
@@ -82,12 +87,39 @@ def _list_filters(search="", trigger_type="", enabled="", reference_doctype=""):
 
 
 @frappe.whitelist()
-def get_automations(search: str = "", trigger_type: str = "", enabled: str = "", reference_doctype: str = "", start: int = 0, page_length: int = 0) -> dict:
+@rate_limited(API_SEARCH_RATE_LIMIT_PER_MINUTE_CONF, API_SEARCH_RATE_LIMIT_PER_MINUTE_DEFAULT)
+def get_automations(search: str = "", trigger_type: str = "", enabled: str = "", reference_doctype: str = "", start: int = 0, page_length: int = AUTOMATIONS_DEFAULT_PAGE_LENGTH) -> dict:
+	"""List messaging automations with server-side filters and bounded pagination.
+
+	Parameters:
+		search (str, optional): Substring filter on title or name.
+		trigger_type (str, optional): Filter by trigger type.
+		enabled (str, optional): ``"1"`` for enabled, ``"0"`` for disabled, ``""`` for all.
+		reference_doctype (str, optional): Filter by trigger reference DocType.
+		start (int, optional): Pagination offset (clamped to ``>= 0``).
+		page_length (int, optional): Page size (default 50, clamped to ``1..api_list_max_page_length``).
+
+	Returns:
+		dict: ``{"items": list[dict], "total_count": int}``.
+
+	Raises:
+		frappe.PermissionError: If the user lacks read permission on Messaging Automation.
+		frappe.RateLimitExceededError: If the per-user search rate limit is exceeded.
+
+	Side effects:
+		Reads from the database and increments per-user rate limit counter in cache.
+	"""
 	check_read(DOCTYPE)
 	filters, or_filters = _list_filters(search, trigger_type, enabled, reference_doctype)
-	start, page_length = max(frappe.utils.cint(start), 0), max(frappe.utils.cint(page_length), 0)
-	# ponytail: counts by plucking names; switch to a COUNT query if a site reaches ~10k automations
-	total_count = len(frappe.get_all(DOCTYPE, filters=filters, or_filters=or_filters, pluck="name"))
+	start = max(frappe.utils.cint(start), 0)
+	page_length = clamp_page_length(page_length, AUTOMATIONS_DEFAULT_PAGE_LENGTH)
+	count_rows = frappe.get_all(
+		DOCTYPE,
+		filters=filters,
+		or_filters=or_filters,
+		fields=[{"COUNT": "name", "as": "n"}],
+	)
+	total_count = frappe.utils.cint(count_rows[0]["n"]) if count_rows else 0
 	rows = frappe.get_all(DOCTYPE, filters=filters, or_filters=or_filters, order_by="modified desc, name desc",
 		limit_start=start, limit_page_length=page_length,
 		fields=["name", "title", "disabled", "modified"])

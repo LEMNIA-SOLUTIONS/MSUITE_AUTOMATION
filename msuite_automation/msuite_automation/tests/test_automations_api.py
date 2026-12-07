@@ -573,7 +573,8 @@ class TestAutomationsApi(unittest.TestCase):
 		rest = api.get_automations(search="ZZ page", start=2, page_length=2)
 		self.assertEqual(len(rest["items"]), 1)
 		self.assertNotIn(rest["items"][0]["name"], [r["name"] for r in first["items"]])
-		self.assertEqual(len(api.get_automations(search="ZZ page")["items"]), 3)  # page_length 0 = all
+		self.assertEqual(len(api.get_automations(search="ZZ page")["items"]), 3)  # default page_length (50) returns all 3
+		self.assertEqual(len(api.get_automations(search="ZZ page", page_length=0)["items"]), 3)  # 0 falls back to default (50)
 		self.assertNotIn("stats", first)
 
 	def test_server_side_filters(self):

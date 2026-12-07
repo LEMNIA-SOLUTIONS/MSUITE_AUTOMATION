@@ -182,3 +182,7 @@ mit
 - **Outbox claim & idempotent run creation (M8):** `Automation Event Outbox` now tracks `status` (`Pending` / `Processing`) and `claimed_at`, and `Messaging Automation Run` stores `idempotency_key` (the outbox name). Outbox rows are deleted only after run execution; `redeliver_outbox` re-queues `Processing` rows whose `claimed_at` exceeds `msuite_outbox_claim_timeout_minutes` (default `10`).
 - **Scheduled trigger filter pushdown (M43):** Non-script `Schedule` triggers convert supported trigger filters into `base_filters` during candidate selection so non-matching prefixes do not exhaust `SCHEDULE_CEILING`.
 - **Manual retry step skipping & cap (M44):** `retry_run` skips every step whose prior outcome was `sent` and enforces a per-run retry cap via `msuite_automation_max_manual_retries` (default `3`), throwing a validation error once reached.
+
+## Bounds & Throttles (Phase 3 Round 2)
+
+- **Bounded `get_automations` listing & rate limit (M45):** `get_automations` defaults `page_length` to `50` (invalid/non-positive values fall back to `50`, values above `api_list_max_page_length` default `200` are clamped), computes `total_count` via a SQL `COUNT` query, and is rate-limited per user via `api_search_rate_limit_per_minute` (default `60`).
