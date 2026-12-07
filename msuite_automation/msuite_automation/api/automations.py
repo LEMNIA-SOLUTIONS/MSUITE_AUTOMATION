@@ -28,6 +28,7 @@ from msuite_automation.msuite_automation.constants import (
 from msuite_automation.msuite_automation.engine import preview
 from msuite_automation.msuite_automation.engine.filters import VIRTUAL_FIELD_RESOLVERS
 from msuite_core.services.permissions.checks import check_delete, check_read, check_write
+from msuite_core.utils.config import get_int_conf
 
 CHILD_TABLES = ("triggers", "filters", "steps", "variable_mappings", "edges", "recipients", "notes")
 CHANNEL_LABEL = {SEND_WHATSAPP: "WA", SEND_EMAIL: "Email", SEND_SMS: "SMS", SEND_NOTIFICATION: NOTIFY_CHANNEL_LABEL}
@@ -550,8 +551,6 @@ def get_runs(name: str, limit: int = RUN_LIST_DEFAULT_LIMIT) -> list[dict]:
 
 	return rows
 
-
-from msuite_core.utils.config import get_int_conf
 
 DEFAULT_MAX_MANUAL_RETRIES_PER_RUN = 3
 MAX_MANUAL_RETRIES_CONF_KEY = "msuite_automation_max_manual_retries"

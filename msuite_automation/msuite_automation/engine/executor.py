@@ -608,24 +608,6 @@ def _sent_nodes(run_name: str | None) -> frozenset[str]:
 	return frozenset(nodes)
 
 
-def _sent_notification_nodes(run_name: str | None) -> frozenset[str]:
-	"""Return node IDs of Send Notification steps already sent in ``run_name``.
-
-	Args:
-		run_name: Name of the prior Messaging Automation Run, or None.
-
-	Returns:
-		frozenset[str]: Node IDs already sent in ``run_name``.
-
-	Raises:
-		None.
-
-	Side Effects:
-		Queries the ``log`` field of Messaging Automation Run when ``run_name`` is set.
-	"""
-	return _sent_nodes(run_name)
-
-
 def _walk(automation, run, doc, ctx_data, paths):
 	"""Advance active paths across the automation graph and persist run state.
 

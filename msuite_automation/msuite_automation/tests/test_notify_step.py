@@ -993,7 +993,7 @@ class TestNotifyStep(unittest.TestCase):
 				"context": json.dumps({"value": ""}),
 				"log": bad_log,
 			}).insert(ignore_permissions=True, ignore_links=True)
-			self.assertEqual(executor._sent_notification_nodes(failed_run.name), frozenset())
+			self.assertEqual(executor._sent_nodes(failed_run.name), frozenset())
 
 		res = api.retry_run(failed_run.name)
 		executor.deliver_outbox(res["name"])
@@ -1002,9 +1002,9 @@ class TestNotifyStep(unittest.TestCase):
 		self.assertEqual(mock_push.call_count, 1)
 
 	def test_retry_of_missing_run_is_empty_set(self):
-		self.assertEqual(executor._sent_notification_nodes(None), frozenset())
-		self.assertEqual(executor._sent_notification_nodes(""), frozenset())
-		self.assertEqual(executor._sent_notification_nodes("RUN-DOES-NOT-EXIST-ZZ"), frozenset())
+		self.assertEqual(executor._sent_nodes(None), frozenset())
+		self.assertEqual(executor._sent_nodes(""), frozenset())
+		self.assertEqual(executor._sent_nodes("RUN-DOES-NOT-EXIST-ZZ"), frozenset())
 
 	@patch("frappe.publish_realtime")
 	@patch("frappe.enqueue")
