@@ -340,11 +340,11 @@ class TestMarketingOptOut(unittest.TestCase):
 
 	def test_is_opted_out_email_contact_only_flag(self):
 		with patch(f"{CH}.frappe.db.exists", side_effect=self._exists_only("Contact", "unsubscribed_email")), \
-		     patch("msuite_email.msuite_email.doctype.msuite_email_unsubscribe.msuite_email_unsubscribe.is_suppressed", return_value=False):
+		     patch("msuite_email.msuite_email.api.email_unsubscribe.is_suppressed", return_value=False):
 			self.assertTrue(channels.is_opted_out("Email", "Optout@Example.com"))
 
 	def test_is_opted_out_false_when_nothing_flagged(self):
 		with patch(f"{CH}.frappe.db.exists", return_value=False), \
-		     patch("msuite_email.msuite_email.doctype.msuite_email_unsubscribe.msuite_email_unsubscribe.is_suppressed", return_value=False):
+		     patch("msuite_email.msuite_email.api.email_unsubscribe.is_suppressed", return_value=False):
 			self.assertFalse(channels.is_opted_out("SMS", "+919876543210"))
 			self.assertFalse(channels.is_opted_out("Email", "ok@example.com"))

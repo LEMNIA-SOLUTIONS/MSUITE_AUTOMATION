@@ -157,8 +157,23 @@ def _keep_saved_conditions(data: dict) -> bool:
 
 @frappe.whitelist(methods=["POST"])
 def save_automation(doc) -> dict:
+	"""Create or update a Messaging Automation, enforcing DocType, target, and SMS account permissions."""
 	check_write(DOCTYPE)
 	data = json.loads(doc) if isinstance(doc, str) else dict(doc)
+	for t in data.get("triggers") or []:
+		ref_dt = (t or {}).get("reference_doctype")
+		if ref_dt:
+			if not frappe.has_permission(ref_dt, "read"):
+				frappe.throw(
+					frappe._("You do not have read permission for {0}").format(ref_dt),
+					frappe.PermissionError,
+				)
+			ref_name = (t or {}).get("reference_name")
+			if ref_name and not frappe.has_permission(ref_dt, "read", doc=ref_name):
+				frappe.throw(
+					frappe._("You do not have read permission for {0}").format(ref_dt),
+					frappe.PermissionError,
+				)
 	locked = _keep_saved_conditions(data)
 	name = data.get("name")
 	if name and frappe.db.exists(DOCTYPE, name):

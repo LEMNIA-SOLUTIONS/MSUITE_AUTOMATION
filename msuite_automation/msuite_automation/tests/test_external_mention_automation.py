@@ -12,6 +12,7 @@ from msuite_automation.msuite_automation.api import automations as api
 from msuite_automation.msuite_automation.constants import RUN_DOCTYPE, RUN_LIST_MAX_LIMIT, SEND_IG_PUBLIC_REPLY
 
 API_ROLE = "WhatsApp Manager"  # role that can write Messaging Automation (see its DocType permissions)
+MENTION_READ_ROLE = "Inbox Agent"  # reads Social Mention; H20 requires read on the automation's target DocType
 SOCIAL_ONLY_ROLE = "Social Manager"  # an MSuite role with no Messaging Automation permission
 
 
@@ -20,7 +21,9 @@ def _user(role: str) -> str:
 	if not frappe.db.exists("User", email):
 		frappe.get_doc({"doctype": "User", "email": email, "first_name": "Ext", "send_welcome_email": 0}).insert(
 			ignore_permissions=True
-		).add_roles(role)
+		)
+	roles = [role, MENTION_READ_ROLE] if role == API_ROLE else [role]
+	frappe.get_doc("User", email).add_roles(*roles)
 	return email
 
 

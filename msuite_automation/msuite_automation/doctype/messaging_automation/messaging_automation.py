@@ -68,8 +68,10 @@ def _json(raw, default):
 
 class MessagingAutomation(Document):
 	def validate(self):
+		"""Validate trigger configuration, graph structure, target permissions, and SMS accounts."""
 		self._ensure_ids()
 		self._validate_triggers()
+		self._validate_access_permissions()
 		errors = validate_graph(self.triggers, self.steps, self.edges)
 		if errors:
 			frappe.throw("<br>".join(errors), title=_("Automation is not valid"))
@@ -112,6 +114,42 @@ class MessagingAutomation(Document):
 					frappe.throw(_("Trigger {0}: offset days must be a whole number from {1} to {2}").format(label, OFFSET_DAYS_MIN, OFFSET_DAYS_MAX))
 			if kind == SCHEDULE and not t.schedule_frequency:
 				frappe.throw(_("Trigger {0}: Frequency is required").format(label))
+
+	def _validate_access_permissions(self):
+		"""Ensure the active user can read every referenced DocType/record and configured or default SMS Account."""
+		for t in self.triggers:
+			ref_dt = getattr(t, "reference_doctype", None)
+			if ref_dt:
+				if not frappe.has_permission(ref_dt, "read"):
+					frappe.throw(
+						_("You do not have read permission for {0}").format(ref_dt),
+						frappe.PermissionError,
+					)
+				ref_name = t.get("reference_name")
+				if ref_name and not frappe.has_permission(ref_dt, "read", doc=ref_name):
+					frappe.throw(
+						_("You do not have read permission for {0}").format(ref_dt),
+						frappe.PermissionError,
+					)
+
+		accounts = [self.sms_account] if getattr(self, "sms_account", None) else []
+		accounts.extend(s.sms_account for s in (self.steps or []) if getattr(s, "sms_account", None))
+		has_unnamed_sms_step = any(
+			getattr(s, "step_type", None) == "Send SMS"
+			and not getattr(s, "sms_account", None)
+			and not getattr(self, "sms_account", None)
+			for s in (self.steps or [])
+		)
+		if (accounts or has_unnamed_sms_step) and "msuite_sms" in frappe.get_installed_apps():
+			from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
+
+			if has_unnamed_sms_step:
+				default_account = get_default_account()
+				if default_account:
+					accounts.append(default_account)
+
+			for acc in dict.fromkeys(accounts):
+				authorize_account(acc, user=frappe.session.user)
 
 	def _schedule_issues(self) -> list[str]:
 		"""A Schedule trigger without a condition enqueues a run for EVERY

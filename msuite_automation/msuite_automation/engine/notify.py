@@ -264,15 +264,45 @@ def _render_template_field(raw: str | None, context: dict, field_label: str) -> 
 		raise frappe.ValidationError(NOTIFY_ERROR_INVALID_TEMPLATE.format(field_label, err)) from err
 
 
-def render_notify(step, doc) -> dict:
+def _readable_doc_snapshot(doc, owner: str | None = None) -> dict:
+	"""Return a plain dict of ``doc`` containing only fields ``owner`` has permlevel access to read."""
+	raw = doc.as_dict() if callable(getattr(doc, "as_dict", None)) else dict(doc or {})
+	doctype = raw.get("doctype") or getattr(doc, "doctype", None)
+	if not doctype or not frappe.db.exists("DocType", doctype):
+		return raw
+	meta = frappe.get_meta(doctype)
+	if owner:
+		if owner == "Administrator" or "System Manager" in frappe.get_roles(owner):
+			return raw
+		roles = set(frappe.get_roles(owner))
+		allowed_levels = {p.permlevel or 0 for p in meta.permissions if p.role in roles and p.read}
+		for df in meta.fields:
+			if (df.permlevel or 0) not in allowed_levels and df.fieldname in raw:
+				raw.pop(df.fieldname, None)
+				frappe.logger(LOGGER_NAME).warning(
+					f"render_notify: omitted restricted field '{df.fieldname}' on {doctype} for owner {owner}"
+				)
+	elif callable(getattr(doc, "has_permlevel_access_to", None)):
+		for df in meta.fields:
+			if df.fieldname in raw and not doc.has_permlevel_access_to(df.fieldname, df=df, permission_type="read"):
+				raw.pop(df.fieldname, None)
+				frappe.logger(LOGGER_NAME).warning(
+					f"render_notify: omitted restricted field '{df.fieldname}' on {doctype}"
+				)
+	return raw
+
+
+def render_notify(step, doc, owner: str | None = None) -> dict:
 	"""Render notification title, body, and sanitized route against ``{"doc": doc}``.
 
 	Truncates the rendered title to NOTIFY_TITLE_MAX characters and sanitizes the
 	rendered route via ``sanitize_route`` (falling back to NOTIFY_DEFAULT_ROUTE).
+	Only fields the automation ``owner`` (or active session user) can read are exposed.
 
 	Args:
 		step: Automation Step document or dict.
 		doc: Trigger document or dict.
+		owner: Optional automation owner user email for permlevel field filtering.
 
 	Returns:
 		dict: ``{"title": str, "body": str, "route": str}``.
@@ -281,10 +311,10 @@ def render_notify(step, doc) -> dict:
 		frappe.ValidationError: If any notification template has invalid or blocked Jinja.
 
 	Side Effects:
-		None.
+		Logs a warning when restricted permlevel fields are omitted.
 	"""
 	# A plain snapshot, not the live Document: templates cannot call methods that re-read the database.
-	context = {"doc": doc.as_dict() if callable(getattr(doc, "as_dict", None)) else doc}  # frappe._dict answers None for unknown attrs
+	context = {"doc": _readable_doc_snapshot(doc, owner=owner)}  # frappe._dict answers None for unknown attrs
 	title = _render_template_field(g(step, "notify_title"), context, "title")[:NOTIFY_TITLE_MAX]
 	body = _render_template_field(g(step, "notify_body"), context, "body")
 	route = sanitize_route(
@@ -391,8 +421,9 @@ def send_notification(ctx, step) -> StepOutcome:
 		return step_error(NOTIFY_ERROR_NO_CHANNEL)
 
 	doc = ctx.doc
+	owner = getattr(getattr(ctx, "automation", None), "owner", None)
 	try:
-		rendered = render_notify(step, doc)
+		rendered = render_notify(step, doc, owner=owner)
 	except frappe.ValidationError as err:
 		return step_error(str(err))
 
