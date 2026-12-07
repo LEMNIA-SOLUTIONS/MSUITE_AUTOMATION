@@ -185,4 +185,4 @@ mit
 
 ## Bounds & Throttles (Phase 3 Round 2)
 
-- **Bounded `get_automations` listing & rate limit (M45):** `get_automations` defaults `page_length` to `50` (invalid/non-positive values fall back to `50`, values above `api_list_max_page_length` default `200` are clamped), computes `total_count` via a SQL `COUNT` query, and is rate-limited per user via `api_search_rate_limit_per_minute` (default `60`).
+- **Bounded `get_automations` listing & rate limit (M45):** `get_automations` defaults `page_length` to `50` (invalid/non-positive values fall back to `50`, values above `api_list_max_page_length` default `200` are clamped), computes `total_count` via `count_rows`, and is rate-limited per user via `api_list_rate_limit_per_minute` (default `60`).

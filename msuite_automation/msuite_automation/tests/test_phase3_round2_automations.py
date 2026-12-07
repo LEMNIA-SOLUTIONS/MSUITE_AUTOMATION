@@ -140,6 +140,9 @@ class TestPhase3Round2Automations(unittest.TestCase):
 				counters[key] = counters.get(key, 0) + amount
 				return counters[key]
 
+			def ttl(self, key):
+				return 60
+
 			def expire(self, key, ttl):
 				return True
 
@@ -178,3 +181,13 @@ class TestPhase3Round2Automations(unittest.TestCase):
 			frappe.set_user("Guest")
 			res = api.get_automations()
 			self.assertEqual(res["items"], [])
+
+		# Cache outage must fail open and not break the endpoint
+		with (
+			patch("msuite_automation.msuite_automation.api.automations.check_read"),
+			patch("frappe.get_all", side_effect=fake_get_all),
+			patch.object(frappe.cache, "expire", side_effect=ConnectionError("redis down")),
+			patch.object(frappe.cache, "incrby", side_effect=ConnectionError("redis down")),
+		):
+			res_fail_open = api.get_automations()
+			self.assertEqual(res_fail_open, {"items": [], "total_count": 0})
