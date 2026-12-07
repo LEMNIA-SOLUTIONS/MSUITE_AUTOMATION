@@ -551,26 +551,72 @@ def get_runs(name: str, limit: int = RUN_LIST_DEFAULT_LIMIT) -> list[dict]:
 	return rows
 
 
+from msuite_core.utils.config import get_int_conf
+
+DEFAULT_MAX_MANUAL_RETRIES_PER_RUN = 3
+MAX_MANUAL_RETRIES_CONF_KEY = "msuite_automation_max_manual_retries"
+
+
+def _count_manual_retries(run_name: str, automation_name: str) -> int:
+	"""Count existing manual retries (runs and queued outbox entries) for ``run_name``.
+
+	Args:
+		run_name: Name of the failed Messaging Automation Run.
+		automation_name: Name of the parent Messaging Automation.
+
+	Returns:
+		int: Number of prior manual retries recorded for ``run_name``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Queries Messaging Automation Run and Automation Event Outbox.
+	"""
+	from msuite_automation.msuite_automation.constants import OUTBOX_DOCTYPE
+	from msuite_automation.msuite_automation.engine.executor import _json
+
+	count = 0
+	for raw_ctx in frappe.get_all(
+		RUN_DOCTYPE,
+		filters={"automation": automation_name, "context": ("like", f"%{run_name}%")},
+		pluck="context",
+	):
+		ctx = _json(raw_ctx, {})
+		if isinstance(ctx, dict) and ctx.get("retry_of") == run_name:
+			count += 1
+	for raw_payload in frappe.get_all(
+		OUTBOX_DOCTYPE,
+		filters={"payload": ("like", f"%{run_name}%")},
+		pluck="payload",
+	):
+		payload = _json(raw_payload, {})
+		if isinstance(payload, dict) and payload.get("retry_of") == run_name:
+			count += 1
+	return count
+
+
 @frappe.whitelist(methods=["POST"])
 def retry_run(run_name: str) -> dict:
 	"""Retry a failed automation execution run by queuing a new run.
 
 	Note:
-		Passes ``retry_of=run.name`` so Notify steps already sent in the failed run
-		are skipped; other send steps rely on existing already_sent/retrying guards.
+		Passes ``retry_of=run.name`` so every step already sent in the failed run
+		is skipped. Enforces a per-run manual retry cap configured via
+		``msuite_automation_max_manual_retries`` (default 3).
 		A retry does not count toward the monthly run plan gate.
 
 	Args:
 		run_name: Name of the failed Messaging Automation Run document.
 
 	Returns:
-		dict: {"name": str} with the newly queued run identifier.
+		dict: {"name": str} with the newly queued outbox/run identifier.
 
 	Raises:
 		frappe.PermissionError: If user lacks write permission on Messaging Automation.
 		frappe.DoesNotExistError: If run_name does not exist.
 		frappe.ValidationError: If run is not Failed, context is empty/invalid, the automation is
-			paused, or the record is gone and the run saved no copy of it.
+			paused, the record is gone and the run saved no copy of it, or the retry cap is reached.
 
 	Side Effects:
 		Inserts an Automation Outbox record and schedules delivery.
@@ -583,6 +629,9 @@ def retry_run(run_name: str) -> dict:
 		frappe.throw(_("Not permitted"), frappe.PermissionError)
 	if run.status != "Failed":
 		frappe.throw(_("Only failed runs can be retried"))
+	max_retries = get_int_conf(MAX_MANUAL_RETRIES_CONF_KEY, DEFAULT_MAX_MANUAL_RETRIES_PER_RUN, minimum=1)
+	if _count_manual_retries(run.name, run.automation) >= max_retries:
+		frappe.throw(_("This run has reached the maximum of {0} manual retries.").format(max_retries))
 	from msuite_automation.msuite_automation.engine.executor import _json, enqueue_run
 	ctx = _json(run.context, None)
 	if not ctx or not isinstance(ctx, dict):

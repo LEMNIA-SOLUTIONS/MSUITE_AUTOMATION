@@ -175,3 +175,10 @@ Pre-commit is configured to use the following tools for checking and formatting 
 ### License
 
 mit
+
+
+## Correctness & Data Integrity Updates (Phase 3 Round 1)
+
+- **Outbox claim & idempotent run creation (M8):** `Automation Event Outbox` now tracks `status` (`Pending` / `Processing`) and `claimed_at`, and `Messaging Automation Run` stores `idempotency_key` (the outbox name). Outbox rows are deleted only after run execution; `redeliver_outbox` re-queues `Processing` rows whose `claimed_at` exceeds `msuite_outbox_claim_timeout_minutes` (default `10`).
+- **Scheduled trigger filter pushdown (M43):** Non-script `Schedule` triggers convert supported trigger filters into `base_filters` during candidate selection so non-matching prefixes do not exhaust `SCHEDULE_CEILING`.
+- **Manual retry step skipping & cap (M44):** `retry_run` skips every step whose prior outcome was `sent` and enforces a per-run retry cap via `msuite_automation_max_manual_retries` (default `3`), throwing a validation error once reached.

@@ -87,7 +87,7 @@ class TestDeliverOutbox(OutboxBase):
 		with patch.object(executor, "run_automation") as run:
 			executor.deliver_outbox(name)
 			executor.deliver_outbox(name)
-		run.assert_called_once_with(name="A", trigger_id="t1", doctype="ToDo", docname="X", value="v")
+		run.assert_called_once_with(name="A", trigger_id="t1", doctype="ToDo", docname="X", value="v", idempotency_key=name)
 		self.assertEqual(outbox_rows(), [])
 
 	def test_missing_row_does_nothing(self):

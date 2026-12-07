@@ -12,9 +12,10 @@ from frappe.utils import add_to_date, cint, get_datetime, now_datetime, nowdate
 from frappe.utils.safe_exec import get_safe_globals, safe_exec
 
 from msuite_core.constants import LOGGER_NAME
+from msuite_core.utils.config import get_int_conf
 from msuite_automation.msuite_automation.constants import (
 	ADD_TO_LIST, DOCTYPE, IF_ELSE, ONCE_PER_DAY, ONCE_PER_DOCUMENT, OUTBOX_DOCTYPE, PATH_RUNNING, PATH_WAITING, QUEUE_SHORT,
-	RECIPIENT_SKIP_REASONS, RESULT_SKIPPED_PREFIX, RESULT_SKIPPED_RECIPIENT_REASONS, RETRY_NOTE_MAX, RUN_CLAIM_TTL_SECONDS, RUN_DOCTYPE, RUN_ERROR_MAX,
+	RECIPIENT_SKIP_REASONS, RESULT_SKIPPED_ALREADY_SENT, RESULT_SKIPPED_PREFIX, RESULT_SKIPPED_RECIPIENT_REASONS, RETRY_NOTE_MAX, RUN_CLAIM_TTL_SECONDS, RUN_DOCTYPE, RUN_ERROR_MAX,
 	RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_SKIPPED, RUN_STATUS_WAITING,
 	SCHEDULE, SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP,
 	SKIP_REASON_ALREADY_SENT, STEP_OUTCOME_KEY, STEP_STATUS_ADDED, STEP_STATUS_ERROR, STEP_STATUS_SENT, STEP_STATUS_SKIPPED, STEP_STATUS_UPDATED,
@@ -36,6 +37,11 @@ DUE_BATCH = 500
 EVENT_CHECK_CAP = 200
 MAX_FAILED_RUNS = 3  # Once per day / Once per document: failed runs of one document before schedule ticks and events stop re-running it
 OUTBOX_REDELIVER_AFTER_MINUTES = 5  # an unclaimed outbox row older than this had its queued job lost
+OUTBOX_REDELIVER_AFTER_MINUTES_KEY = "msuite_outbox_redeliver_after_minutes"
+OUTBOX_CLAIM_TIMEOUT_MINUTES = 10  # a Processing row claimed longer than this had its worker crash
+OUTBOX_CLAIM_TIMEOUT_MINUTES_KEY = "msuite_outbox_claim_timeout_minutes"
+OUTBOX_STATUS_PENDING = "Pending"
+OUTBOX_STATUS_PROCESSING = "Processing"
 OUTBOX_REDELIVER_BATCH = 200  # rows re-queued per tick, so a long Redis outage does not flood the queue on recovery
 OUTBOX_JOB_PREFIX = "outbox"
 DELIVER_OUTBOX_PATH = "msuite_automation.msuite_automation.engine.executor.deliver_outbox"
@@ -92,31 +98,97 @@ def enqueue_run(name, trigger_id, doctype, docname, value="", discriminator="", 
 	payload = dict(name=name, trigger_id=trigger_id, doctype=doctype, docname=docname, value=value,
 		discriminator=discriminator, doc_dict=doc_dict, skip_checks=skip_checks, phone=phone, retry=retry,
 		retry_of=retry_of)
-	row = frappe.get_doc({"doctype": OUTBOX_DOCTYPE, "payload": json.dumps(payload, default=str)}).insert(ignore_permissions=True)
+	row = frappe.get_doc({"doctype": OUTBOX_DOCTYPE, "status": OUTBOX_STATUS_PENDING, "payload": json.dumps(payload, default=str)}).insert(ignore_permissions=True)
 	enqueue_safely(DELIVER_OUTBOX_PATH, queue=QUEUE_SHORT,
 		job_id=f"{OUTBOX_JOB_PREFIX}:{row.name}", deduplicate=True, outbox=row.name)
 	return row.name
 
 
-def deliver_outbox(outbox) -> None:
-	"""Claim an outbox row by deleting it, then run its automation. The DELETE row count is the claim, so a
-	duplicate delivery finds nothing and does nothing (never runs twice). Commits right after the claim."""
+def deliver_outbox(outbox: str) -> None:
+	"""Claim an outbox row atomically as Processing, run its automation, then delete the outbox row.
+
+	If a Messaging Automation Run already exists with ``idempotency_key == outbox``,
+	deletes the outbox row and returns without re-running.
+
+	Args:
+		outbox: Name of the Automation Event Outbox record.
+
+	Returns:
+		None.
+
+	Raises:
+		Exception: Re-raises any unhandled exception from ``run_automation`` after rolling back
+			the run transaction so the claimed outbox row remains for redelivery.
+
+	Side Effects:
+		Updates outbox status to Processing, runs the automation, and deletes the outbox row.
+	"""
+	if frappe.db.exists(RUN_DOCTYPE, {"idempotency_key": outbox}):
+		frappe.db.sql(f"delete from `tab{OUTBOX_DOCTYPE}` where name=%s", outbox)
+		frappe.db.commit()
+		return
 	payload = frappe.db.get_value(OUTBOX_DOCTYPE, outbox, "payload")
 	if not payload:
 		return
-	frappe.db.sql(f"delete from `tab{OUTBOX_DOCTYPE}` where name=%s", outbox)
+	frappe.db.sql(
+		f"update `tab{OUTBOX_DOCTYPE}` set status=%s, claimed_at=%s where name=%s and status=%s",
+		(OUTBOX_STATUS_PROCESSING, now_datetime(), outbox, OUTBOX_STATUS_PENDING),
+	)
 	if not frappe.db.sql("select row_count()")[0][0]:
 		return
 	frappe.db.commit()
-	run_automation(**json.loads(payload))
+	try:
+		run_automation(**json.loads(payload), idempotency_key=outbox)
+	except Exception:
+		frappe.db.rollback()
+		raise
+	frappe.db.sql(f"delete from `tab{OUTBOX_DOCTYPE}` where name=%s", outbox)
+	frappe.db.commit()
 
 
 def redeliver_outbox() -> None:
-	"""Scheduled safety net: re-queue outbox rows nobody claimed within OUTBOX_REDELIVER_AFTER_MINUTES
-	(Redis was down or flushed). Capped per tick; a failing enqueue is logged and the rest continue."""
-	cutoff = add_to_date(now_datetime(), minutes=-OUTBOX_REDELIVER_AFTER_MINUTES)
-	names = frappe.get_all(OUTBOX_DOCTYPE, filters={"creation": ("<", cutoff)}, order_by="creation asc",
-		limit=OUTBOX_REDELIVER_BATCH + 1, pluck="name")
+	"""Scheduled safety net: re-queue Pending outbox rows and stale Processing rows.
+
+	Re-queues Pending rows older than ``msuite_outbox_redeliver_after_minutes`` and
+	resets Processing rows whose ``claimed_at`` is older than
+	``msuite_outbox_claim_timeout_minutes`` back to Pending before re-queuing.
+
+	Args:
+		None.
+
+	Returns:
+		None.
+
+	Raises:
+		None. Logging handles per-row enqueue failures.
+
+	Side Effects:
+		Resets stale Processing rows to Pending and enqueues ``deliver_outbox`` jobs.
+	"""
+	claim_timeout = get_int_conf(OUTBOX_CLAIM_TIMEOUT_MINUTES_KEY, OUTBOX_CLAIM_TIMEOUT_MINUTES, minimum=1)
+	stale_cutoff = add_to_date(now_datetime(), minutes=-claim_timeout)
+	stale_names = frappe.get_all(
+		OUTBOX_DOCTYPE,
+		filters={"status": OUTBOX_STATUS_PROCESSING, "claimed_at": ("<", stale_cutoff)},
+		order_by="claimed_at asc",
+		limit=OUTBOX_REDELIVER_BATCH,
+		pluck="name",
+	)
+	for name in stale_names:
+		frappe.db.sql(
+			f"update `tab{OUTBOX_DOCTYPE}` set status=%s, claimed_at=NULL where name=%s and status=%s and claimed_at < %s",
+			(OUTBOX_STATUS_PENDING, name, OUTBOX_STATUS_PROCESSING, stale_cutoff),
+		)
+
+	redeliver_after = get_int_conf(OUTBOX_REDELIVER_AFTER_MINUTES_KEY, OUTBOX_REDELIVER_AFTER_MINUTES, minimum=1)
+	cutoff = add_to_date(now_datetime(), minutes=-redeliver_after)
+	names = frappe.get_all(
+		OUTBOX_DOCTYPE,
+		filters={"status": OUTBOX_STATUS_PENDING, "creation": ("<", cutoff)},
+		order_by="creation asc",
+		limit=OUTBOX_REDELIVER_BATCH + 1,
+		pluck="name",
+	)
 	if len(names) > OUTBOX_REDELIVER_BATCH:
 		frappe.logger(LOGGER_NAME).warning(f"redeliver_outbox: more than {OUTBOX_REDELIVER_BATCH} undelivered events, the rest wait for the next tick")
 		names = names[:OUTBOX_REDELIVER_BATCH]
@@ -333,6 +405,14 @@ def _node_executor(automation, graph, ctx, log):
 			retrying=cint(path.get("retry_count")) > 0,
 			entry=entry,
 		)
+		if node_id in (ctx.get("already_sent_nodes") or ()):
+			outcome = RESULT_SKIPPED_ALREADY_SENT
+			entry["result"] = str(outcome)
+			entry[STEP_OUTCOME_KEY] = getattr(outcome, STEP_OUTCOME_KEY)
+			if hasattr(outcome, "reason") and outcome.reason is not None:
+				entry["reason"] = outcome.reason
+			path["retry_count"] = 0
+			return ""
 		try:
 			outcome = S.execute(node_ctx, step)
 			entry["result"] = str(outcome)
@@ -482,13 +562,13 @@ def _persist(run, paths, log) -> None:
 	run.save(ignore_permissions=True)
 
 
-def _sent_notification_nodes(run_name: str | None) -> frozenset[str]:
-	"""Return node IDs of Send Notification steps that already sent in a prior run.
+def _sent_nodes(run_name: str | None) -> frozenset[str]:
+	"""Return node IDs of steps whose outcome in a prior run was ``sent``.
 
-	Reads ``run_name``'s ``log`` JSON and collects ``node_id`` for every entry with
-	``step_type == SEND_NOTIFICATION`` whose outcome is ``STEP_STATUS_SENT`` (or
-	``skipped: already sent`` from an earlier retry). Returns an empty set when the
-	run is missing, has an empty log, or has invalid JSON (never raises).
+	Reads ``run_name``'s ``log`` JSON and collects ``node_id`` for every entry
+	whose outcome is ``STEP_STATUS_SENT`` (or ``skipped: already sent`` from an
+	earlier retry). Returns an empty set when the run is missing, has an empty
+	log, or has invalid JSON (never raises).
 
 	Args:
 		run_name: Name of the prior Messaging Automation Run, or None.
@@ -518,7 +598,7 @@ def _sent_notification_nodes(run_name: str | None) -> frozenset[str]:
 		return frozenset()
 	nodes: set[str] = set()
 	for entry in entries:
-		if not isinstance(entry, dict) or entry.get("step_type") != SEND_NOTIFICATION:
+		if not isinstance(entry, dict):
 			continue
 		status, reason = outcome_of(entry)
 		if status == STEP_STATUS_SENT or (status == STEP_STATUS_SKIPPED and reason == SKIP_REASON_ALREADY_SENT):
@@ -526,6 +606,24 @@ def _sent_notification_nodes(run_name: str | None) -> frozenset[str]:
 			if node_id:
 				nodes.add(str(node_id))
 	return frozenset(nodes)
+
+
+def _sent_notification_nodes(run_name: str | None) -> frozenset[str]:
+	"""Return node IDs of Send Notification steps already sent in ``run_name``.
+
+	Args:
+		run_name: Name of the prior Messaging Automation Run, or None.
+
+	Returns:
+		frozenset[str]: Node IDs already sent in ``run_name``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Queries the ``log`` field of Messaging Automation Run when ``run_name`` is set.
+	"""
+	return _sent_nodes(run_name)
 
 
 def _walk(automation, run, doc, ctx_data, paths):
@@ -556,7 +654,7 @@ def _walk(automation, run, doc, ctx_data, paths):
 	ctx = frappe._dict(automation=automation, doc=doc, value=ctx_data.get("value") or "",
 		discriminator=ctx_data.get("discriminator") or "", trigger_id=run.trigger_id, phone=ctx_data.get("phone"),
 		run_started_at=getattr(run, "creation", None), run=getattr(run, "name", None),
-		already_sent_nodes=_sent_notification_nodes(ctx_data.get("retry_of")))
+		already_sent_nodes=_sent_nodes(ctx_data.get("retry_of")))
 	counter = itertools.count(len(paths) + 1)
 	paths = advance(graph, paths, _node_executor(automation, graph, ctx, log), lambda: f"p{next(counter)}")
 	log.extend({"path_id": p["path_id"], "node_id": p["node_id"], "step_id": p["node_id"], "result": "error", "error": p.pop("error"),
@@ -565,12 +663,14 @@ def _walk(automation, run, doc, ctx_data, paths):
 	_persist(run, paths, log)
 
 
-def run_automation(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None):
+def run_automation(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None, idempotency_key: str | None = None):
 	"""Run one automation for one record.
 
 	``retry=True`` marks a user-requested retry of a failed run, which does not
-	count toward the monthly run limit. When ``retry_of`` is given, Notify steps
+	count toward the monthly run limit. When ``retry_of`` is given, steps
 	already sent in that run are skipped with ``skipped: already sent``.
+	When ``idempotency_key`` is given and a run with that key already exists,
+	returns ``None`` without running again.
 
 	Args:
 		name: Messaging Automation document name.
@@ -584,6 +684,7 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 		phone: Optional override phone number.
 		retry: Whether this run is a retry (bypasses monthly run plan gate).
 		retry_of: Name of the failed Messaging Automation Run being retried, if any.
+		idempotency_key: Optional unique key (typically the outbox record name) to deduplicate deliveries.
 
 	Returns:
 		str | None: Created Messaging Automation Run name, or None if skipped/failed early.
@@ -597,6 +698,8 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 	"""
 	run, claim_key, run_saved = None, None, False
 	try:
+		if idempotency_key and frappe.db.exists(RUN_DOCTYPE, {"idempotency_key": idempotency_key}):
+			return None
 		automation = frappe.get_doc(DOCTYPE, name)
 		if automation.disabled:
 			return None
@@ -658,11 +761,26 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 		ctx_data = {"value": value, "discriminator": discriminator, "doc_dict": doc_dict, "phone": phone}
 		if retry_of:
 			ctx_data["retry_of"] = retry_of
-		run = frappe.get_doc({"doctype": RUN_DOCTYPE, "automation": name, "trigger_id": trigger.trigger_id, "status": "Running",
-			"reference_doctype": doctype, "reference_name": ref_name, "context": json.dumps(ctx_data, default=str),
-			"log": json.dumps([{"path_id": "p1", "node_id": trigger.trigger_id, "step_id": trigger.trigger_id, "step_type": "Trigger", "result": "started", "at": str(now_datetime())}])})
+		run_doc_data = {
+			"doctype": RUN_DOCTYPE,
+			"automation": name,
+			"trigger_id": trigger.trigger_id,
+			"status": "Running",
+			"reference_doctype": doctype,
+			"reference_name": ref_name,
+			"context": json.dumps(ctx_data, default=str),
+			"log": json.dumps([{"path_id": "p1", "node_id": trigger.trigger_id, "step_id": trigger.trigger_id, "step_type": "Trigger", "result": "started", "at": str(now_datetime())}]),
+		}
+		if idempotency_key:
+			run_doc_data["idempotency_key"] = idempotency_key
+		run = frappe.get_doc(run_doc_data)
 		run.flags.is_retry = bool(retry)
-		run.insert(ignore_permissions=True, ignore_links=True)
+		try:
+			run.insert(ignore_permissions=True, ignore_links=True)
+		except (frappe.UniqueValidationError, frappe.DuplicateEntryError):
+			if idempotency_key:
+				return None
+			raise
 		run_saved = True
 		_walk(automation, run, doc, ctx_data, start_paths(trigger.trigger_id))
 		return run.name
@@ -905,9 +1023,81 @@ def sweep_stuck_runs() -> None:
 			frappe.log_error(title=f"Messaging Automation Run sweep failed: {name}")
 
 
+def _trigger_base_filters(automation, trigger) -> list:
+	"""Convert a schedule trigger's configured filters into ``frappe.get_all`` ``base_filters``.
+
+	Only real database columns with SQL-equivalent operators are pushed down;
+	virtual fields, ``!=`` (due to SQL NULL semantics), and multi-rule ``Any``
+	logic are left to the in-worker ``_passes`` guard.
+
+	Args:
+		automation: Messaging Automation document.
+		trigger: Schedule trigger row.
+
+	Returns:
+		list: Filter triples suitable for ``frappe.get_all(..., filters=...)``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Reads DocType metadata via ``frappe.get_meta``.
+	"""
+	doctype = trigger.reference_doctype
+	if not doctype:
+		return []
+	try:
+		meta = frappe.get_meta(doctype)
+	except Exception:
+		return []
+
+	from msuite_automation.msuite_automation.engine.filters import get_virtual_field_resolver
+
+	base_filters: list = []
+	if getattr(automation, "skip_return_documents", 0) and meta.has_field("is_return"):
+		base_filters.append(["is_return", "=", 0])
+
+	rules = [
+		dict(f) if isinstance(f, dict) else f.as_dict()
+		for f in (getattr(automation, "filters", None) or [])
+		if (f.get("trigger_id") if isinstance(f, dict) else getattr(f, "trigger_id", None)) in ("", None, trigger.trigger_id)
+	]
+	rules = [r for r in rules if r.get("field")]
+	if not rules:
+		return base_filters
+	if (getattr(trigger, "filter_logic", None) or "All") == "Any" and len(rules) > 1:
+		return base_filters
+
+	standard_fields = {"name", "owner", "creation", "modified", "docstatus"}
+	for rule in rules:
+		field = rule["field"]
+		if get_virtual_field_resolver(doctype, field):
+			continue
+		if field not in standard_fields and not meta.has_field(field):
+			continue
+		op = rule.get("operator") or "="
+		expected = rule.get("value")
+		exp_norm = normalize(expected)
+		if op == "is set":
+			base_filters.append([field, "is", "set"])
+		elif op == "is not set":
+			base_filters.append([field, "is", "not set"])
+		elif op == "contains" and exp_norm:
+			base_filters.append([field, "like", f"%{exp_norm}%"])
+		elif op == "in":
+			items = [x.strip() for x in str(expected or "").split(",") if x.strip()]
+			if items:
+				base_filters.append([field, "in", items])
+		elif op == "=" and exp_norm:
+			base_filters.append([field, "=", exp_norm])
+		elif op in (">", "<", ">=", "<=") and exp_norm:
+			base_filters.append([field, op, exp_norm])
+	return base_filters
+
+
 def run_scheduled(name, trigger_id=None) -> None:
 	"""Schedule trigger. With a condition script: legacy script mode
-	(`_contact_list` / `_data_list`). Otherwise: every doc of the trigger's DocType."""
+	(`_contact_list` / `_data_list`). Otherwise: every matching doc of the trigger's DocType."""
 	automation = frappe.get_doc(DOCTYPE, name)
 	trigger = trigger_row(automation, trigger_id, None) or next((t for t in automation.triggers if t.trigger_type == SCHEDULE), None)
 	if trigger is None:
@@ -934,4 +1124,5 @@ def run_scheduled(name, trigger_id=None) -> None:
 		return
 	if not trigger.reference_doctype:
 		return
-	enqueue_pending(name, trigger.trigger_id, trigger.reference_doctype, automation.send_frequency)
+	base_filters = _trigger_base_filters(automation, trigger)
+	enqueue_pending(name, trigger.trigger_id, trigger.reference_doctype, automation.send_frequency, base_filters=base_filters)
