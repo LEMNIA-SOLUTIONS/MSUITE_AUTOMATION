@@ -4,6 +4,7 @@ MSuite Automation for the MSuite platform: event triggers, filters, multi-step a
 
 #### Features & Permissions
 - **Automation Condition Edit Permissions**: `get_condition_edit_access` validates role write access, document ownership (for specific automations), and permlevel 1 permissions before allowing condition modifications.
+- **Target & Account Row-Level Access (H20, H21)**: `save_automation` and `MessagingAutomation.validate` verify `read` permission on every trigger's `reference_doctype` (and `reference_name` if set) and authorize configured `sms_account` values (including step overrides, or the default `SMS Account` for unnamed `Send SMS` steps) via `authorize_account`. At runtime, `executor._load_doc` checks `frappe.has_permission(doctype, "read", doc=doc, user=automation.owner)` and marks denied runs `Skipped` with reason `owner_cannot_read_target`; `notify.render_notify`, `channels.render_sms`, and `channels.render_email` omit fields whose `permlevel` the owner cannot read; `channels.send_sms` resolves and authorizes the named or default SMS Account for `automation.owner` before rendering or sending.
 - **Instagram Mention Consent & Templates**:
   - `get_ig_step_meta`: Returns step configuration limits, expiry windows, and `templates_enabled` flag.
   - `send_ig_consent_template`: Skips execution with `RESULT_SKIPPED_TEMPLATES_DISABLED` when site-level messenger templates flag is disabled.
