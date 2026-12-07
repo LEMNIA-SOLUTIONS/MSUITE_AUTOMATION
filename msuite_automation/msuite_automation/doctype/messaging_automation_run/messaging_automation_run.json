@@ -14,7 +14,7 @@
   {"fieldname": "resume_at", "fieldtype": "Datetime", "label": "Resume At", "search_index": 1, "read_only": 1},
   {"fieldname": "idempotency_key", "fieldtype": "Data", "label": "Idempotency Key", "unique": 1, "search_index": 1, "read_only": 1},
   {"fieldname": "section_log", "fieldtype": "Section Break", "label": "Log"},
-  {"fieldname": "context", "fieldtype": "Code", "label": "Context", "options": "JSON", "read_only": 1},
+  {"fieldname": "context", "permlevel": 1, "fieldtype": "Code", "label": "Context", "options": "JSON", "read_only": 1},
   {"fieldname": "log", "fieldtype": "Code", "label": "Log", "options": "JSON", "read_only": 1},
   {"fieldname": "paths", "fieldtype": "Table", "label": "Paths", "options": "Automation Run Path", "read_only": 1}
  ],
@@ -29,10 +29,20 @@
    "role": "System Manager"
   },
   {
+   "permlevel": 1,
+   "read": 1,
+   "role": "System Manager"
+  },
+  {
    "delete": 1,
    "export": 1,
    "read": 1,
    "report": 1,
+   "role": "MSuite Admin"
+  },
+  {
+   "permlevel": 1,
+   "read": 1,
    "role": "MSuite Admin"
   },
   {
