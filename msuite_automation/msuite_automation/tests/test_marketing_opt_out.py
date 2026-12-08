@@ -334,8 +334,12 @@ class TestMarketingOptOut(unittest.TestCase):
 		return exists
 
 	def test_is_opted_out_sms_contact_only_flag(self):
-		"""STOP from a number outside every Audience only flags the Contact."""
-		with patch(f"{CH}.frappe.db.exists", side_effect=self._exists_only("Contact", "unsubscribed_sms")):
+		"""STOP from a number outside every Audience only flags the Contact (fallback without msuite_sms)."""
+		apps_without_sms = [a for a in (frappe.get_installed_apps() or []) if a != "msuite_sms"]
+		with (
+			patch("frappe.get_installed_apps", return_value=apps_without_sms),
+			patch(f"{CH}.frappe.db.exists", side_effect=self._exists_only("Contact", "unsubscribed_sms")),
+		):
 			self.assertTrue(channels.is_opted_out("SMS", "+919876543210"))
 
 	def test_is_opted_out_email_contact_only_flag(self):

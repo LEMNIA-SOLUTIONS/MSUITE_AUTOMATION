@@ -59,6 +59,30 @@ def whatsapp_opted_out(phone: str) -> bool:
 	return module.is_opted_out(phone) if module else False
 
 
+def _sms_opted_out(phone: str) -> bool | None:
+	"""Check the canonical SMS opt-out registry when ``msuite_sms`` is installed.
+
+	Args:
+		phone: Raw or formatted phone number string.
+
+	Returns:
+		bool | None: Result of ``msuite_sms.sms.services.consent.is_sms_opted_out``
+		when ``msuite_sms`` is installed, or ``None`` when ``msuite_sms`` is not
+		installed so the caller can fall back to local store checks.
+
+	Raises:
+		None.
+
+	Side effects:
+		Lazily imports ``msuite_sms.sms.services.consent`` and performs DB reads.
+	"""
+	if "msuite_sms" not in (frappe.get_installed_apps() or []):
+		return None
+	from msuite_sms.sms.services.consent import is_sms_opted_out
+
+	return bool(is_sms_opted_out(phone))
+
+
 def whatsapp_has_consent(phone: str) -> bool:
 	"""The WhatsApp recorded opt-in registry. A site without the app has nothing to send, so nothing to block."""
 	module = channel_app("WhatsApp")
@@ -93,9 +117,27 @@ _OPT_OUT_FIELD = {"WhatsApp": "unsubscribed_whatsapp", "SMS": "unsubscribed_sms"
 
 
 def is_opted_out(channel: str, address) -> bool:
-	"""Same consent registries the bulk senders honour (audit H6):
-	Audience Member per-channel flags for phones, the global email
-	suppression registry (+ unsubscribed Email Recipient rows) for email."""
+	"""Check whether ``address`` has opted out of ``channel``.
+
+	For ``SMS``, delegates to ``msuite_sms.sms.services.consent.is_sms_opted_out``
+	when ``msuite_sms`` is installed and falls back to local store checks when it
+	is not. Email and WhatsApp use their existing channel registries and stores.
+
+	Args:
+		channel: Channel name (``"Email"``, ``"WhatsApp"``, or ``"SMS"``).
+		address: Email address, phone number, or WhatsApp BSUID.
+
+	Returns:
+		bool: ``True`` if the recipient is opted out or suppressed on ``channel``,
+		``False`` otherwise.
+
+	Raises:
+		KeyError: If ``channel`` is not a supported opt-out channel.
+
+	Side effects:
+		Database reads (and lazy import of ``msuite_sms.sms.services.consent`` for
+		``SMS`` when ``msuite_sms`` is installed).
+	"""
 	if not address:
 		return False
 	if channel == "Email":
@@ -132,6 +174,10 @@ def is_opted_out(channel: str, address) -> bool:
 				meta = json.loads(handle.metadata) if isinstance(handle.metadata, str) else dict(handle.metadata or {})
 				return bool(meta.get("opted_out"))
 			return False
+	if channel == "SMS":
+		sms_opted_out = _sms_opted_out(str(address))
+		if sms_opted_out is not None:
+			return sms_opted_out
 
 	digits = re.sub(r"\D", "", str(address))
 	if not digits:
