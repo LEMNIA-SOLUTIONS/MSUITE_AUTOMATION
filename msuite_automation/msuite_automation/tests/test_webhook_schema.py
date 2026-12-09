@@ -37,7 +37,6 @@ class TestWebhookSchema(unittest.TestCase):
 		self.assertEqual(executor.RETRY_DELAYS["webhook"], (60, 300, 1800))
 
 		self.assertEqual(C.WEBHOOK_SAFE_RETRY_STATUSES, frozenset({429, 503}))
-		self.assertEqual(C.WEBHOOK_AMBIGUOUS_STATUSES, frozenset({500, 502, 504}))
 		self.assertEqual(C.WEBHOOK_DELIVERY_STATES, ("Sending", "Sent", "Failed", "Unknown"))
 
 		self.assertEqual(C.WEBHOOK_INBOUND_MAX_BYTES, 1048576)

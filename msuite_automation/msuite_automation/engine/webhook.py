@@ -100,7 +100,7 @@ def send_webhook(ctx, step) -> StepOutcome:
 		status, _response_headers, body = request_capped(
 			built.method, built.url, headers=built.headers, app_headers=built.app_headers,
 			params=built.params or None, body=built.body, max_bytes=WEBHOOK_MAX_RESPONSE_BYTES,
-			timeout=_timeout(step),
+			timeout=request_timeout(step),
 		)
 	except Exception as err:  # classify_result decides what each kind of failure means
 		error = err
@@ -109,7 +109,7 @@ def send_webhook(ctx, step) -> StepOutcome:
 	result = classify_result(status, error)
 	retry_ambiguous = bool(cint(g(step, "webhook_retry_ambiguous")))
 	webhook_ledger.finish(key, _ledger_state(result, retry_ambiguous), http_status=status, run=ctx.get("run") or "")
-	reason = _reason(status, error)
+	reason = failure_reason(status, error)
 	if result == "sent":
 		mapped = webhook_vars.extract_response_vars(
 			g(step, "webhook_mappings") or [], status, _response_headers, body
@@ -165,8 +165,16 @@ def _ledger_state(result: ResultClass, retry_ambiguous: bool) -> str:
 	return WEBHOOK_STATE_FAILED
 
 
-def _reason(status: int | None, error: BaseException | None) -> str:
-	"""Describe a failure without the URL, headers or secrets."""
+def failure_reason(status: int | None, error: BaseException | None) -> str:
+	"""Describe a failure without the URL, headers or secrets.
+
+	Args:
+		status: HTTP status code, or None if no response was received.
+		error: Exception raised during the request, or None.
+
+	Returns:
+		str: Human-readable failure reason safe for logs and API responses.
+	"""
 	if error is None:
 		return f"HTTP {status}"
 	if isinstance(error, FetchTooLargeError):
@@ -180,12 +188,33 @@ def _reason(status: int | None, error: BaseException | None) -> str:
 	return type(error).__name__
 
 
-def _timeout(step) -> int:
-	"""Return the step timeout in seconds: the default when unset or below the minimum, cut to the maximum."""
+def request_timeout(step) -> int:
+	"""Return the step timeout in seconds: the default when unset or below the minimum, cut to the maximum.
+
+	Args:
+		step: Automation Step document or dict.
+
+	Returns:
+		int: Clamped timeout in seconds.
+	"""
 	seconds = cint(g(step, "webhook_timeout"))
 	if seconds < WEBHOOK_TIMEOUT_MIN_SECONDS:
 		return WEBHOOK_DEFAULT_TIMEOUT_SECONDS
 	return min(seconds, WEBHOOK_TIMEOUT_MAX_SECONDS)
+
+
+def response_log_text(body: bytes | None) -> str:
+	"""Decode a response body snippet for logging, capped to ``WEBHOOK_LOG_RESPONSE_CHARS``.
+
+	Args:
+		body: Raw response bytes, or None.
+
+	Returns:
+		str: UTF-8 decoded text (invalid sequences replaced), truncated to
+			``WEBHOOK_LOG_RESPONSE_CHARS`` characters.
+	"""
+	raw = (body or b"")[: WEBHOOK_LOG_RESPONSE_CHARS * UTF8_BYTES_PER_CHAR]
+	return raw.decode("utf-8", errors="replace")[:WEBHOOK_LOG_RESPONSE_CHARS]
 
 
 def _event_version(ctx) -> str:
@@ -202,10 +231,9 @@ def _fill_entry(ctx, header_names: list, status: int | None, started: float, bod
 	entry = ctx.get("entry")
 	if not isinstance(entry, dict):
 		return
-	text = (body or b"")[: WEBHOOK_LOG_RESPONSE_CHARS * UTF8_BYTES_PER_CHAR].decode("utf-8", errors="replace")
 	entry.update(
 		http_status=status,
 		duration_ms=int((time.monotonic() - started) * MS_PER_SECOND),
-		response=text[:WEBHOOK_LOG_RESPONSE_CHARS],
+		response=response_log_text(body),
 		header_names=list(header_names),
 	)

@@ -40,7 +40,7 @@ from msuite_automation.msuite_automation.constants import (
 	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_AUTH_BEARER, WEBHOOK_AUTH_SIGNATURE,
 	WEBHOOK_BODY_MODE_CUSTOM, WEBHOOK_BODY_MODE_SNAPSHOT,
 	WEBHOOK_BODY_MODES, WEBHOOK_DEFAULT_TIMEOUT_SECONDS, WEBHOOK_EVENT_DOCTYPE,
-	WEBHOOK_EVENT_STATUS_RECEIVED, WEBHOOK_INBOUND_RECENT_EVENTS, WEBHOOK_LOG_RESPONSE_CHARS,
+	WEBHOOK_EVENT_STATUS_RECEIVED, WEBHOOK_INBOUND_RECENT_EVENTS,
 	WEBHOOK_MAX_HEADERS, WEBHOOK_MAX_RESPONSE_BYTES, WEBHOOK_SECRET_BYTES, WEBHOOK_SECRET_MASK,
 	WEBHOOK_TEST_RATE_PER_MINUTE, WEBHOOK_TEST_RATE_WINDOW_SECONDS,
 	WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TRIGGER,
@@ -49,7 +49,6 @@ from msuite_automation.msuite_automation.constants import (
 from msuite_automation.msuite_automation.engine import preview, webhook, webhook_vars
 from msuite_automation.msuite_automation.engine.filters import VIRTUAL_FIELD_RESOLVERS
 from msuite_automation.msuite_automation.engine.webhook_request import WebhookRequestError, build_request
-from msuite_automation.msuite_automation.engine.webhook_vars import get_available_variables
 from msuite_core.services.permissions.checks import check_create, check_delete, check_read, check_write
 from msuite_core.utils.config import get_int_conf
 
@@ -854,7 +853,7 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 			params=built.params or None,
 			body=built.body,
 			max_bytes=WEBHOOK_MAX_RESPONSE_BYTES,
-			timeout=webhook._timeout(step),
+			timeout=webhook.request_timeout(step),
 		)
 	except Exception as err:  # classify_result maps exceptions to test verdicts
 		error = err
@@ -868,19 +867,16 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 	)
 	response_info = None
 	if status is not None or body:
-		text = (body or b"")[: WEBHOOK_LOG_RESPONSE_CHARS * webhook.UTF8_BYTES_PER_CHAR].decode(
-			"utf-8", errors="replace"
-		)
 		response_info = {
 			"status": status,
 			"duration_ms": duration_ms,
-			"body": text[:WEBHOOK_LOG_RESPONSE_CHARS],
+			"body": webhook.response_log_text(body),
 		}
 	return {
 		"request": request_info,
 		"response": response_info,
 		"verdict": verdict,
-		"error": None if verdict == "sent" else webhook._reason(status, error),
+		"error": None if verdict == "sent" else webhook.failure_reason(status, error),
 		"variables": variables,
 	}
 
