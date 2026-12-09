@@ -7,11 +7,17 @@ keeps the trigger cache fresh.
 
 import json
 import re
+from urllib.parse import urlparse
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
 
+from msuite_core.constants import (
+	WEBHOOK_ALLOWED_METHODS,
+	WEBHOOK_HEADER_DENYLIST,
+	WEBHOOK_HEADER_DENY_PREFIX,
+)
 from msuite_automation.msuite_automation.constants import (
 	ADD_TO_LIST,
 	CONTACT_DOCTYPE,
@@ -38,9 +44,14 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_EMAIL,
 	SEND_NOTIFICATION,
 	SEND_SMS,
+	SEND_WEBHOOK,
 	SEND_WHATSAPP,
 	SWITCH,
 	UPDATE_FIELD,
+	WEBHOOK_HEADER_NAME_RE,
+	WEBHOOK_MAX_HEADERS,
+	WEBHOOK_TIMEOUT_MAX_SECONDS,
+	WEBHOOK_TIMEOUT_MIN_SECONDS,
 )
 from msuite_automation.msuite_automation.engine.filters import get_virtual_field_resolver
 from msuite_automation.msuite_automation.engine.notify import parse_notify_users
@@ -269,6 +280,85 @@ class MessagingAutomation(Document):
 		if st.notify_priority not in NOTIFY_PRIORITIES:
 			frappe.throw(_("{0}: priority must be one of {1}").format(what, ", ".join(NOTIFY_PRIORITIES)))
 
+	def _validate_webhook_step(self, st, graph, check, what):
+		"""Validate Send Webhook step method, URL, query/body JSON, headers, and timeout.
+
+		Args:
+			st: Automation Step child row.
+			graph: Compiled automation Graph (unused, kept for signature parity).
+			check: Field-existence validator callable (unused, kept for signature parity).
+			what: Human-readable step label (``Step <step_id>``).
+
+		Returns:
+			None.
+
+		Raises:
+			frappe.ValidationError: If method, URL, query, body, headers, or timeout is invalid.
+
+		Side Effects:
+			None.
+		"""
+		method = str(st.webhook_method or "").strip().upper()
+		if method not in WEBHOOK_ALLOWED_METHODS:
+			frappe.throw(_("{0}: HTTP method must be one of {1}").format(what, ", ".join(WEBHOOK_ALLOWED_METHODS)))
+
+		url = str(st.webhook_url or "").strip()
+		if not url:
+			frappe.throw(_("{0}: webhook URL cannot be empty").format(what))
+		if "{{" not in url and "{%" not in url:
+			parsed = urlparse(url)
+			if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+				frappe.throw(_("{0}: webhook URL must use https:// with a valid host").format(what))
+
+		query_raw = str(st.webhook_query or "").strip()
+		if query_raw:
+			try:
+				query_obj = json.loads(query_raw)
+			except ValueError:
+				query_obj = None
+			if not isinstance(query_obj, dict):
+				frappe.throw(_("{0}: query params must be a valid JSON object").format(what))
+
+		body_mode = str(st.webhook_body_mode or "Record snapshot").strip()
+		if method == "GET" and body_mode != "None":
+			frappe.throw(_("{0}: GET requests must use body mode None").format(what))
+
+		if body_mode == "Custom JSON":
+			body_raw = str(st.webhook_body or "").strip()
+			if not body_raw:
+				frappe.throw(_("{0}: body is required when body mode is Custom JSON").format(what))
+			try:
+				body_obj = json.loads(body_raw)
+			except ValueError:
+				body_obj = None
+			if not isinstance(body_obj, dict):
+				frappe.throw(_("{0}: body must be a valid JSON object").format(what))
+
+		headers = st.get("webhook_headers") or []
+		if len(headers) > WEBHOOK_MAX_HEADERS:
+			frappe.throw(_("{0}: at most {1} headers are allowed").format(what, WEBHOOK_MAX_HEADERS))
+		seen_headers = set()
+		for hdr in headers:
+			hname = str(hdr.get("header_name") or "").strip()
+			if not hname or not re.fullmatch(WEBHOOK_HEADER_NAME_RE, hname):
+				frappe.throw(_("{0}: invalid header name {1}").format(what, hname or _("(blank)")))
+			lower = hname.lower()
+			if lower in WEBHOOK_HEADER_DENYLIST or lower.startswith(WEBHOOK_HEADER_DENY_PREFIX):
+				frappe.throw(_("{0}: header {1} is not allowed").format(what, hname))
+			if lower in seen_headers:
+				frappe.throw(_("{0}: duplicate header {1}").format(what, hname))
+			seen_headers.add(lower)
+
+		raw_timeout = st.get("webhook_timeout")
+		if raw_timeout is not None and raw_timeout != "":
+			timeout = _to_int(raw_timeout)
+			if timeout is None or (timeout != 0 and (timeout < WEBHOOK_TIMEOUT_MIN_SECONDS or timeout > WEBHOOK_TIMEOUT_MAX_SECONDS)):
+				frappe.throw(
+					_("{0}: timeout must be between {1} and {2} seconds").format(
+						what, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TIMEOUT_MAX_SECONDS
+					)
+				)
+
 	def _validate_fields_exist(self):
 		check = self._check
 		trigger_by_id = {t.trigger_id: t for t in self.triggers if t.trigger_id}
@@ -292,6 +382,8 @@ class MessagingAutomation(Document):
 			what = _("Step {0}").format(st.step_id)
 			if st.step_type == SEND_NOTIFICATION:
 				self._validate_notify_step(st, graph, check, what)
+			if st.step_type == SEND_WEBHOOK:
+				self._validate_webhook_step(st, graph, check, what)
 			if st.step_type == UPDATE_FIELD:
 				if st.update_field in PROTECTED_UPDATE_FIELDS:
 					frappe.throw(_("Step {0}: field {1} cannot be updated").format(st.step_id, st.update_field))
@@ -381,10 +473,131 @@ class MessagingAutomation(Document):
 
 		clear_cache()
 
+	def load_children_from_db(self):
+		"""Load child tables and nested Automation Webhook Header rows for each step.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Reads Automation Webhook Header records from the database onto each step's
+			``webhook_headers`` attribute.
+		"""
+		super().load_children_from_db()
+		step_names = [st.name for st in (self.steps or []) if st.name]
+		headers_by_step: dict[str, list] = {name: [] for name in step_names}
+		if step_names:
+			rows = frappe.get_all(
+				"Automation Webhook Header",
+				filters={
+					"parent": ("in", step_names),
+					"parenttype": "Automation Step",
+					"parentfield": "webhook_headers",
+				},
+				fields=["name", "parent"],
+				order_by="idx asc",
+			)
+			for row in rows:
+				headers_by_step.setdefault(row.parent, []).append(
+					frappe.get_doc("Automation Webhook Header", row.name)
+				)
+		for st in self.steps or []:
+			st.webhook_headers = headers_by_step.get(st.name, [])
+
+	def _sync_webhook_headers(self):
+		"""Persist nested Automation Webhook Header rows for each Automation Step.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Replaces Automation Webhook Header rows in the database and ``__Auth`` for
+			every step in ``self.steps``.
+		"""
+		for st in self.steps or []:
+			if not st.name:
+				continue
+			incoming = st.get("webhook_headers") or []
+			resolved = []
+			for hdr in incoming:
+				val = hdr.get_password("header_value", raise_exception=False) if hasattr(hdr, "get_password") else hdr.get("header_value")
+				resolved.append({"header_name": hdr.get("header_name"), "header_value": val or ""})
+			old_names = frappe.get_all(
+				"Automation Webhook Header",
+				filters={
+					"parent": st.name,
+					"parenttype": "Automation Step",
+					"parentfield": "webhook_headers",
+				},
+				pluck="name",
+			)
+			for old_name in old_names:
+				frappe.delete_doc("Automation Webhook Header", old_name, ignore_permissions=True, force=True)
+			saved_headers = []
+			for idx, hdr in enumerate(resolved, start=1):
+				hdoc = frappe.get_doc(
+					{
+						"doctype": "Automation Webhook Header",
+						"parent": st.name,
+						"parenttype": "Automation Step",
+						"parentfield": "webhook_headers",
+						"idx": idx,
+						"header_name": hdr["header_name"],
+						"header_value": hdr["header_value"],
+					}
+				)
+				hdoc.insert(ignore_permissions=True)
+				saved_headers.append(hdoc)
+			st.webhook_headers = saved_headers
+
+	def _delete_webhook_headers(self):
+		"""Delete nested Automation Webhook Header rows when the automation is trashed.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Deletes Automation Webhook Header records and their ``__Auth`` entries.
+		"""
+		step_names = [st.name for st in (self.steps or []) if st.name]
+		if not step_names:
+			return
+		old_names = frappe.get_all(
+			"Automation Webhook Header",
+			filters={
+				"parent": ("in", step_names),
+				"parenttype": "Automation Step",
+				"parentfield": "webhook_headers",
+			},
+			pluck="name",
+		)
+		for old_name in old_names:
+			frappe.delete_doc("Automation Webhook Header", old_name, ignore_permissions=True, force=True)
+
 	def on_update(self):
+		self._sync_webhook_headers()
 		self._clear()
 
 	def on_trash(self):
+		self._delete_webhook_headers()
 		self._clear()
 
 	def after_rename(self, old_name, new_name, merge=False):

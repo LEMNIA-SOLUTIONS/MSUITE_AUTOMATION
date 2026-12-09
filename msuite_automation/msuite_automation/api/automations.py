@@ -29,7 +29,7 @@ from msuite_automation.msuite_automation.constants import (
 	NOTIFY_CHANNEL_LABEL, RESULT_SKIPPED_PREFIX, RUN_DOCTYPE, RUN_ERROR_MAX,
 	RUN_LIST_DEFAULT_LIMIT, RUN_LIST_MAX_LIMIT, RUN_STATUS_FAILED, RUN_STATUS_SKIPPED, SCHEDULE,
 	SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP, SKIP_MAPPING_CHECK_FLAG,
-	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, outcome_of, step_skipped,
+	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_SECRET_MASK, WEBHOOK_TRIGGER, outcome_of, step_skipped,
 )
 from msuite_automation.msuite_automation.engine import preview
 from msuite_automation.msuite_automation.engine.filters import VIRTUAL_FIELD_RESOLVERS
@@ -162,12 +162,155 @@ def get_automations(search: str = "", trigger_type: str = "", enabled: str = "",
 	return {"items": items, "total_count": total_count}
 
 
+def _is_secret_mask(value) -> bool:
+	"""Return True when value is the fixed mask or a non-empty string of asterisks.
+
+	Args:
+		value: Incoming Password field value from the client.
+
+	Returns:
+		bool: True if value represents a masked placeholder rather than a new secret.
+
+	Raises:
+		None.
+
+	Side Effects:
+		None.
+	"""
+	if not value:
+		return False
+	text = str(value)
+	return text == WEBHOOK_SECRET_MASK or set(text) == {"*"}
+
+
+def _mask_webhook_secrets(data: dict) -> dict:
+	"""Replace set webhook Password values with WEBHOOK_SECRET_MASK in a serialized automation.
+
+	Args:
+		data: Serialized Messaging Automation dictionary from ``doc.as_dict()``.
+
+	Returns:
+		dict: The same dictionary with set webhook secrets masked.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place.
+	"""
+	for st in data.get("steps") or []:
+		if st.get("webhook_signing_secret"):
+			st["webhook_signing_secret"] = WEBHOOK_SECRET_MASK
+		for hdr in st.get("webhook_headers") or []:
+			if hdr.get("header_value"):
+				hdr["header_value"] = WEBHOOK_SECRET_MASK
+	for trig in data.get("triggers") or []:
+		if trig.get("webhook_secret"):
+			trig["webhook_secret"] = WEBHOOK_SECRET_MASK
+	return data
+
+
+def _extract_stored_webhook_secrets(doc) -> tuple[dict[str, str], dict[tuple[str, str], str], dict[str, str]]:
+	"""Read existing decrypted webhook secrets from a loaded Messaging Automation document.
+
+	Args:
+		doc: Existing Messaging Automation document loaded from the database.
+
+	Returns:
+		tuple[dict[str, str], dict[tuple[str, str], str], dict[str, str]]:
+			``(step_secrets, header_secrets, trigger_secrets)`` keyed by ``step_id``,
+			``(step_id, header_name.lower())``, and ``trigger_id``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Reads encrypted passwords from ``__Auth``.
+	"""
+	step_secrets: dict[str, str] = {}
+	header_secrets: dict[tuple[str, str], str] = {}
+	for st in doc.steps or []:
+		sid = st.step_id
+		if not sid:
+			continue
+		val = st.get_password("webhook_signing_secret", raise_exception=False)
+		if val:
+			step_secrets[sid] = val
+		for hdr in st.get("webhook_headers") or []:
+			hname = str(hdr.header_name or "").strip().lower()
+			if not hname:
+				continue
+			hval = hdr.get_password("header_value", raise_exception=False)
+			if hval:
+				header_secrets[(sid, hname)] = hval
+
+	trigger_secrets: dict[str, str] = {}
+	for trig in doc.triggers or []:
+		tid = trig.trigger_id
+		if not tid:
+			continue
+		tval = trig.get_password("webhook_secret", raise_exception=False)
+		if tval:
+			trigger_secrets[tid] = tval
+
+	return step_secrets, header_secrets, trigger_secrets
+
+
+def _restore_masked_webhook_secrets(
+	data: dict,
+	step_secrets: dict[str, str],
+	header_secrets: dict[tuple[str, str], str],
+	trigger_secrets: dict[str, str],
+) -> None:
+	"""Carry stored webhook secrets across child-row recreation when incoming values are masked.
+
+	Args:
+		data: Incoming automation payload dictionary.
+		step_secrets: Stored step signing secrets keyed by ``step_id``.
+		header_secrets: Stored header values keyed by ``(step_id, header_name.lower())``.
+		trigger_secrets: Stored trigger secrets keyed by ``trigger_id``.
+
+	Returns:
+		None.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place and strips ``CHILD_SKIP_FIELDS`` from nested ``webhook_headers`` rows.
+	"""
+	for st in data.get("steps") or []:
+		sid = st.get("step_id")
+		if _is_secret_mask(st.get("webhook_signing_secret")):
+			st["webhook_signing_secret"] = step_secrets.get(sid, "") if sid else ""
+		clean_headers = []
+		for hdr in st.get("webhook_headers") or []:
+			clean_hdr = {k: v for k, v in hdr.items() if k not in CHILD_SKIP_FIELDS}
+			hname = str(clean_hdr.get("header_name") or "").strip().lower()
+			if _is_secret_mask(clean_hdr.get("header_value")):
+				clean_hdr["header_value"] = header_secrets.get((sid, hname), "") if (sid and hname) else ""
+			clean_headers.append(clean_hdr)
+		if "webhook_headers" in st:
+			st["webhook_headers"] = clean_headers
+
+	for trig in data.get("triggers") or []:
+		tid = trig.get("trigger_id")
+		if _is_secret_mask(trig.get("webhook_secret")):
+			trig["webhook_secret"] = trigger_secrets.get(tid, "") if tid else ""
+
+
 @frappe.whitelist()
 def get_automation(name: str) -> dict:
 	check_read(DOCTYPE)
 	doc = frappe.get_doc(DOCTYPE, name)
 	doc.apply_fieldlevel_read_permissions()
-	return doc.as_dict()
+	data = doc.as_dict()
+	for st_doc, st_dict in zip(doc.steps or [], data.get("steps") or []):
+		st_dict["webhook_headers"] = [
+			h.as_dict() if hasattr(h, "as_dict") else dict(h)
+			for h in (st_doc.get("webhook_headers") or [])
+		]
+	return _mask_webhook_secrets(data)
 
 
 def _keep_saved_conditions(data: dict) -> bool:
@@ -207,8 +350,11 @@ def save_automation(doc) -> dict:
 	if name and frappe.db.exists(DOCTYPE, name):
 		target = frappe.get_doc(DOCTYPE, name)
 		target.check_permission("write")
+		step_secrets, header_secrets, trigger_secrets = _extract_stored_webhook_secrets(target)
 	else:
 		target = frappe.new_doc(DOCTYPE)
+		step_secrets, header_secrets, trigger_secrets = {}, {}, {}
+	_restore_masked_webhook_secrets(data, step_secrets, header_secrets, trigger_secrets)
 	target.update({k: v for k, v in data.items() if k not in SKIP_FIELDS})
 	for table in CHILD_TABLES:
 		clean = [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in data.get(table) or []]
@@ -242,6 +388,21 @@ def duplicate_automation(name: str) -> dict:
 	copy.flags.ignore_permlevel_for_fields = ["condition"]
 	for t in copy.triggers:
 		t.flags.ignore_permlevel_for_fields = ["condition"]
+		if t.trigger_type == WEBHOOK_TRIGGER:
+			t.webhook_hook_id = ""
+			t.webhook_secret = ""
+	for src_step, copy_step in zip(src.steps or [], copy.steps or []):
+		step_secret = src_step.get_password("webhook_signing_secret", raise_exception=False)
+		if step_secret:
+			copy_step.webhook_signing_secret = step_secret
+		copied_headers = []
+		for src_hdr in src_step.get("webhook_headers") or []:
+			hdr_secret = src_hdr.get_password("header_value", raise_exception=False) if hasattr(src_hdr, "get_password") else src_hdr.get("header_value")
+			copied_headers.append({
+				"header_name": src_hdr.get("header_name"),
+				"header_value": hdr_secret or "",
+			})
+		copy_step.webhook_headers = copied_headers
 	copy.insert()
 	return {"name": copy.name}
 
