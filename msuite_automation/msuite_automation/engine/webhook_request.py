@@ -21,6 +21,9 @@ from msuite_automation.msuite_automation.constants import (
 	HDR_SIGNATURE,
 	HDR_TEST,
 	HDR_TIMESTAMP,
+	WEBHOOK_BODY_MODE_CUSTOM,
+	WEBHOOK_BODY_MODE_NONE,
+	WEBHOOK_BODY_MODE_SNAPSHOT,
 	WEBHOOK_MAX_REQUEST_BYTES,
 	WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS,
 	WEBHOOK_USER_AGENT,
@@ -28,9 +31,9 @@ from msuite_automation.msuite_automation.constants import (
 from msuite_automation.msuite_automation.engine.graph import g
 from msuite_automation.msuite_automation.engine.notify import _readable_doc_snapshot, _render_template_field
 
-BODY_MODE_SNAPSHOT = "Record snapshot"
-BODY_MODE_CUSTOM = "Custom JSON"
-BODY_MODE_NONE = "None"
+BODY_MODE_SNAPSHOT = WEBHOOK_BODY_MODE_SNAPSHOT
+BODY_MODE_CUSTOM = WEBHOOK_BODY_MODE_CUSTOM
+BODY_MODE_NONE = WEBHOOK_BODY_MODE_NONE
 DEFAULT_METHOD = "POST"
 CONTENT_TYPE_JSON = "application/json"
 MASK_CHAR = "*"

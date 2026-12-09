@@ -31,6 +31,7 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_IG_PUBLIC_REPLY,
 	SEND_NOTIFICATION,
 	SEND_SMS,
+	SEND_WEBHOOK,
 	SEND_WHATSAPP,
 	SCHEDULE,
 	SKIP_REASON_NO_RECIPIENT,
@@ -40,6 +41,7 @@ from msuite_automation.msuite_automation.constants import (
 	UPDATE_FIELD,
 	WAIT,
 	WAIT_EVENT,
+	WEBHOOK_CHANNEL_KEY,
 )
 from msuite_automation.msuite_automation.engine import channels, steps as S
 from msuite_automation.msuite_automation.engine.executor import _already_ran, _passes, effective_automation, switch_handle, trigger_row
@@ -310,6 +312,55 @@ def _preview_notify(step, doc) -> dict:
 	}
 
 
+def _preview_webhook(automation, step, doc) -> dict:
+	"""Build dry-run preview payload for a Send Webhook step without sending or writing.
+
+	Args:
+		automation: Effective Messaging Automation document or dict.
+		step: Automation Step row or dict.
+		doc: Target document or dict.
+
+	Returns:
+		dict: ``{"channels": ["webhook"], "method": str, "url": str, "header_names": list,
+			"query": dict, "body": str | None, "verdict": "ok" | "blocked"}``.
+
+	Raises:
+		WebhookRequestError: If the request cannot be built (caught by ``_dry_run`` and reported
+			in ``row["error"]``).
+
+	Side Effects:
+		None. No HTTP call and no database write.
+	"""
+	from msuite_automation.msuite_automation.engine import webhook
+	from msuite_automation.msuite_automation.engine.webhook_request import build_request
+	from msuite_core.utils.safe_fetch import UnsafeUrlError
+
+	triggers = getattr(automation, "triggers", None) or []
+	default_trigger_id = g(triggers[0], "trigger_id") if triggers else ""
+	ctx = frappe._dict(
+		automation=automation,
+		doc=doc,
+		run="",
+		trigger_id=g(step, "trigger_id") or default_trigger_id or "",
+		vars={},
+	)
+	built = build_request(ctx, step, delivery_key=f"dry-run:{g(step, 'step_id') or ''}", is_test=False)
+	try:
+		webhook.validate_public_url(built.url)
+		verdict = "ok"
+	except UnsafeUrlError:
+		verdict = "blocked"
+	return {
+		"channels": [WEBHOOK_CHANNEL_KEY],
+		"method": built.method,
+		"url": built.url,
+		"header_names": list(built.header_names),
+		"query": dict(built.params),
+		"body": built.body.decode("utf-8", errors="replace") if built.body is not None else None,
+		"verdict": verdict,
+	}
+
+
 def _preview(automation, step, doc) -> dict:
 	eff = effective_automation(automation, step, doc.get("doctype"))
 	t = step.step_type
@@ -372,4 +423,6 @@ def _preview(automation, step, doc) -> dict:
 		}
 	if t == SEND_NOTIFICATION:
 		return _preview_notify(step, doc)
+	if t == SEND_WEBHOOK:
+		return _preview_webhook(eff, step, doc)
 	return {"skipped": f"unknown step type {t}"}
