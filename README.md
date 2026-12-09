@@ -187,7 +187,7 @@ import hashlib, hmac
 def verify_signature(secret: str, timestamp: str, raw_body: bytes, signature: str) -> bool:
     source = f"{timestamp}.".encode("utf-8") + raw_body
     digest = hmac.new(secret.encode("utf-8"), source, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(digest, signature)
+    return hmac.compare_digest(digest.encode("utf-8"), signature.encode("utf-8"))
 ```
 
 Verified Node.js receiver check:
@@ -200,7 +200,10 @@ function verifySignature(secret, timestamp, rawBody, signature) {
     .createHmac("sha256", secret)
     .update(Buffer.concat([Buffer.from(`${timestamp}.`, "utf8"), rawBody]))
     .digest("hex");
-  return crypto.timingSafeEqual(Buffer.from(digest, "utf8"), Buffer.from(signature, "utf8"));
+  const expected = Buffer.from(digest, "utf8");
+  const received = Buffer.from(String(signature), "utf8");
+  // timingSafeEqual throws when the lengths differ, so check the length first.
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
 }
 ```
 
