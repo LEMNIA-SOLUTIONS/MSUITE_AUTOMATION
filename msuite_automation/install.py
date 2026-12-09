@@ -1,6 +1,6 @@
 import frappe
 
-# Modules that used to belong to msuite_workspace.
+# Modules that moved from the legacy monolith into this app.
 MOVED_MODULES = ('MSuite Automation',)
 
 
