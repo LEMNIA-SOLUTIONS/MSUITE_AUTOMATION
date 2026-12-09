@@ -9,8 +9,11 @@ import unittest
 from unittest.mock import patch
 
 import frappe
+import frappe.app
 from frappe.utils import add_to_date, now_datetime
 from werkzeug.datastructures import Headers
+from werkzeug.test import EnvironBuilder
+from werkzeug.wrappers import Request
 
 from msuite_automation.msuite_automation import constants as C
 from msuite_automation.msuite_automation.api import automations as api
@@ -27,12 +30,13 @@ THREAD_TIMEOUT_SECONDS = 20
 class FakeRequest:
 	"""Minimal Werkzeug-compatible request stub for inbound webhook tests."""
 
-	def __init__(self, body: bytes, headers: dict | None = None, method: str = "POST"):
+	def __init__(self, body: bytes, headers: dict | None = None, method: str = "POST", args: dict | None = None):
 		self._body = body
 		self.headers = Headers(headers or {})
 		self.method = method
 		self.content_length = len(body)
 		self.host = "lemnia.localhost"
+		self.args = frappe._dict(args or {})
 
 	def get_data(self, cache: bool = True, as_text: bool = False, parse_form_data: bool = False):
 		"""Return raw request body bytes or decoded text."""
@@ -92,7 +96,7 @@ def _deliver_in_thread(site, sites_path, hook_id, body, headers, barrier, result
 	frappe.connect()
 	try:
 		frappe.set_user("Guest")
-		frappe.local.request = FakeRequest(body, headers=headers)
+		frappe.local.request = FakeRequest(body, headers=headers, args={"hook": hook_id})
 		frappe.local.form_dict = frappe._dict(hook=hook_id)
 		frappe.local.response = frappe._dict()
 		frappe.local.request_ip = "198.51.100.77"
@@ -104,8 +108,8 @@ def _deliver_in_thread(site, sites_path, hook_id, body, headers, barrier, result
 		frappe.destroy()
 
 
-class TestWebhookInbound(unittest.TestCase):
-	"""Verify inbound Webhook trigger lifecycle, receiver security, deduplication, and APIs."""
+class _WebhookInboundTestBase(unittest.TestCase):
+	"""Shared fixtures and cleanup for inbound webhook tests."""
 
 	def setUp(self):
 		"""Set up clean state, track created records, and mock background enqueueing."""
@@ -215,7 +219,11 @@ class TestWebhookInbound(unittest.TestCase):
 		prev_user = frappe.session.user
 		if as_guest:
 			frappe.set_user("Guest")
-		frappe.local.request = FakeRequest(body, headers=headers)
+		frappe.local.request = FakeRequest(
+			body,
+			headers=headers,
+			args={"hook": hook_id} if hook_id is not None else {},
+		)
 		frappe.local.form_dict = frappe._dict({"hook": hook_id} if hook_id is not None else {})
 		frappe.local.response = frappe._dict()
 		frappe.local.request_ip = ip
@@ -254,6 +262,9 @@ class TestWebhookInbound(unittest.TestCase):
 			self.created_users.append(u.name)
 			frappe.db.commit()
 		return email
+
+class TestWebhookInbound(_WebhookInboundTestBase):
+	"""Verify inbound Webhook trigger lifecycle, receiver security, deduplication, and APIs."""
 
 	# ── Auth tests ────────────────────────────────────────────────────────────
 
@@ -319,10 +330,11 @@ class TestWebhookInbound(unittest.TestCase):
 		self.assertEqual(st_disabled, 404)
 		self.assertEqual(body_unknown, body_disabled)
 
-		# Missing hook parameter -> non-2xx and no event
+		# Missing hook parameter -> 404 with same body as unknown hook and no event
 		before_count = frappe.db.count(C.WEBHOOK_EVENT_DOCTYPE)
-		with self.assertRaises(Exception):
-			self._call_receive(None, body, {})
+		st_missing, body_missing = self._call_receive(None, body, {})
+		self.assertEqual(st_missing, 404)
+		self.assertEqual(body_missing, body_unknown)
 		self.assertEqual(frappe.db.count(C.WEBHOOK_EVENT_DOCTYPE), before_count)
 
 	# ── Body validation & Review Focus 4 ──────────────────────────────────────
@@ -544,7 +556,7 @@ class TestWebhookInbound(unittest.TestCase):
 		fake_cache = FakeCache()
 
 		frappe.set_user("Guest")
-		frappe.local.request = FakeRequest(body, headers=hdrs)
+		frappe.local.request = FakeRequest(body, headers=hdrs, args={"hook": hook_id})
 		frappe.local.form_dict = frappe._dict(hook=hook_id)
 		frappe.local.response = frappe._dict()
 		frappe.local.request_ip = "198.51.100.99"
@@ -674,3 +686,199 @@ class TestWebhookInbound(unittest.TestCase):
 				doc3.insert(ignore_permissions=True)
 		finally:
 			frappe.set_user("Administrator")
+
+	def test_auth_non_ascii_values_return_false_without_crashing(self):
+		"""Non-ASCII signature headers and bearer tokens return False instead of raising TypeError."""
+		body = b'{"ok":true}'
+		now_ms = int(time.time() * 1000)
+		self.assertFalse(WI.verify_signature("ascii-secret", str(now_ms), "é🎉", body, now_ms))
+		self.assertFalse(WI.verify_signature("séc🚀et", str(now_ms), "0" * 64, body, now_ms))
+		self.assertFalse(WI.verify_bearer("ascii-secret", "Bearer é🎉"))
+		self.assertFalse(WI.verify_bearer("séc🚀et", "Bearer wrong"))
+
+	def test_batch_duplicate_entry_rollback_preserves_earlier_items(self):
+		"""A DuplicateEntryError rollback on item 2 in a batch must not discard item 1 or its outbox row."""
+		name, hook_id, secret = self._create_webhook_automation("batch-dup-race", dedupe_path="id")
+
+		existing = frappe.get_doc({
+			"doctype": C.WEBHOOK_EVENT_DOCTYPE,
+			"hook_id": hook_id,
+			"automation": name,
+			"trigger_id": "t1",
+			"delivery_id": "dup-2",
+			"payload_hash": "0" * 64,
+			"status": C.WEBHOOK_EVENT_STATUS_QUEUED,
+			"received_at": now_datetime(),
+			"payload": '{"id":"dup-2"}',
+			"headers": "{}",
+		}).insert(ignore_permissions=True)
+		self.created_events.append(existing.name)
+		frappe.db.commit()
+
+		batch_body = json.dumps([
+			{"id": "ok-1", "v": 1},
+			{"id": "dup-2", "v": 2},
+		]).encode("utf-8")
+
+		orig_get_value = frappe.db.get_value
+		dup_lookup_count = {"n": 0}
+
+		def _racy_get_value(doctype, filters=None, fieldname="name", *args, **kwargs):
+			if (
+				doctype == C.WEBHOOK_EVENT_DOCTYPE
+				and isinstance(filters, dict)
+				and filters.get("delivery_id") == "dup-2"
+			):
+				dup_lookup_count["n"] += 1
+				if dup_lookup_count["n"] == 1:
+					return None
+			return orig_get_value(doctype, filters, fieldname, *args, **kwargs)
+
+		with patch.object(frappe.db, "get_value", side_effect=_racy_get_value):
+			st, out = self._call_receive(hook_id, batch_body, self._sign_headers(secret, batch_body))
+
+		self.assertEqual(st, 202)
+		self.assertEqual(len(out["events"]), 2)
+		first_event_name = out["events"][0]
+		self.assertEqual(out["events"][1], existing.name)
+		self.assertTrue(frappe.db.exists(C.WEBHOOK_EVENT_DOCTYPE, first_event_name))
+		outbox_rows = frappe.get_all(C.OUTBOX_DOCTYPE, fields=["name", "payload"])
+		matching = [r for r in outbox_rows if json.loads(r.payload).get("docname") == first_event_name]
+		self.assertEqual(len(matching), 1)
+
+
+class TestReceiveThroughFrappeRequestParsing(_WebhookInboundTestBase):
+	"""Verify receive() through real Werkzeug Request + frappe.app.make_form_dict parsing."""
+
+	def _call_receive_real(
+		self,
+		query_string: dict | None,
+		body_bytes: bytes,
+		headers: dict | None = None,
+		content_type: str = "application/json",
+		ip: str = "203.0.113.9",
+	) -> tuple[int, dict]:
+		"""Build a real Werkzeug Request, run frappe.app.make_form_dict, and call receive()."""
+		prev_user = frappe.session.user
+		frappe.set_user("Guest")
+		env = EnvironBuilder(
+			method="POST",
+			path="/api/method/msuite_automation.msuite_automation.api.webhooks.receive",
+			query_string=query_string or {},
+			data=body_bytes,
+			content_type=content_type,
+			headers=headers or {},
+		).get_environ()
+		request = Request(env)
+		frappe.local.request = request
+		frappe.app.make_form_dict(request)
+		frappe.local.response = frappe._dict()
+		frappe.local.request_ip = ip
+		try:
+			with patch("frappe.rate_limiter.frappe.cache", FakeCache()):
+				out = webhook_api.receive()
+			status = frappe.local.response.get("http_status_code", 200)
+			return status, out
+		finally:
+			frappe.set_user(prev_user)
+			frappe.local.request = self._prev_request
+
+	def test_real_request_json_object_array_and_body_hook_override(self):
+		"""Signed JSON object, JSON array of 2, and body containing 'hook':'other' all route via ?hook= -> 202."""
+		_name, hook_id, secret = self._create_webhook_automation("real-parse")
+
+		obj_body = b'{"event":"lead.created","amount":42}'
+		st_obj, out_obj = self._call_receive_real(
+			{"hook": hook_id},
+			obj_body,
+			self._sign_headers(secret, obj_body),
+		)
+		self.assertEqual(st_obj, 202)
+		self.assertEqual(len(out_obj["events"]), 1)
+		ev_obj = frappe.get_doc(C.WEBHOOK_EVENT_DOCTYPE, out_obj["events"][0])
+		self.assertEqual(json.loads(ev_obj.payload), json.loads(obj_body))
+
+		arr_body = b'[{"n":1},{"n":2}]'
+		st_arr, out_arr = self._call_receive_real(
+			{"hook": hook_id},
+			arr_body,
+			self._sign_headers(secret, arr_body),
+		)
+		self.assertEqual(st_arr, 202)
+		self.assertEqual(len(out_arr["events"]), 2)
+		self.assertEqual(
+			[json.loads(frappe.get_doc(C.WEBHOOK_EVENT_DOCTYPE, n).payload) for n in out_arr["events"]],
+			json.loads(arr_body),
+		)
+
+		override_body = b'{"hook":"other","ok":true}'
+		st_ovr, out_ovr = self._call_receive_real(
+			{"hook": hook_id},
+			override_body,
+			self._sign_headers(secret, override_body),
+		)
+		self.assertEqual(st_ovr, 202)
+		self.assertEqual(len(out_ovr["events"]), 1)
+		ev_ovr = frappe.get_doc(C.WEBHOOK_EVENT_DOCTYPE, out_ovr["events"][0])
+		self.assertEqual(json.loads(ev_ovr.payload), json.loads(override_body))
+
+	def test_real_request_form_encoded_missing_hook_and_wrong_sig(self):
+		"""Form-encoded POST -> 400; missing ?hook= -> identical 404; wrong signature -> 401."""
+		_name, hook_id, secret = self._create_webhook_automation("real-errors")
+
+		form_body = b"a=1&b=2"
+		st_form, _ = self._call_receive_real(
+			{"hook": hook_id},
+			form_body,
+			self._sign_headers(secret, form_body),
+			content_type="application/x-www-form-urlencoded",
+		)
+		self.assertEqual(st_form, 400)
+
+		st_unknown, body_unknown = self._call_receive_real(
+			{"hook": "unknown-hook-id"},
+			b'{"x":1}',
+		)
+		st_missing, body_missing = self._call_receive_real(
+			None,
+			b'{"x":1}',
+		)
+		self.assertEqual(st_unknown, 404)
+		self.assertEqual(st_missing, 404)
+		self.assertEqual(body_missing, body_unknown)
+
+		st_sig, _ = self._call_receive_real(
+			{"hook": hook_id},
+			b'{"x":1}',
+			{C.HDR_TIMESTAMP: str(int(time.time() * 1000)), C.HDR_SIGNATURE: "0" * 64},
+		)
+		self.assertEqual(st_sig, 401)
+
+	def test_real_request_non_ascii_auth_returns_identical_401(self):
+		"""Non-ASCII signature header and bearer token return 401 with the standard auth-error body."""
+		_name1, sig_hook, _s1 = self._create_webhook_automation("real-nonascii-sig", auth_mode="MSuite signature")
+		_name2, br_hook, _s2 = self._create_webhook_automation("real-nonascii-br", auth_mode="Bearer token")
+		body = b'{"x":1}'
+
+		st_std, body_std = self._call_receive_real(
+			{"hook": sig_hook},
+			body,
+			{C.HDR_TIMESTAMP: str(int(time.time() * 1000)), C.HDR_SIGNATURE: "0" * 64},
+		)
+		self.assertEqual(st_std, 401)
+
+		st_sig_na, body_sig_na = self._call_receive_real(
+			{"hook": sig_hook},
+			body,
+			{C.HDR_TIMESTAMP: str(int(time.time() * 1000)), C.HDR_SIGNATURE: "é🎉"},
+		)
+		self.assertEqual(st_sig_na, 401)
+		self.assertEqual(body_sig_na, body_std)
+
+		st_br_na, body_br_na = self._call_receive_real(
+			{"hook": br_hook},
+			body,
+			{"Authorization": "Bearer é🎉"},
+		)
+		self.assertEqual(st_br_na, 401)
+		self.assertEqual(body_br_na, body_std)

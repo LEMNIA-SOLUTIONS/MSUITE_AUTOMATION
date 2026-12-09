@@ -56,7 +56,7 @@ def verify_signature(secret: str, timestamp: str, signature: str, raw_body: byte
 	if abs(now_ms - ts_ms) > WEBHOOK_INBOUND_MAX_SKEW_MS:
 		return False
 	expected = sign(secret, ts_ms, raw_body or b"")
-	return hmac.compare_digest(expected, str(signature).strip())
+	return hmac.compare_digest(expected.encode("utf-8"), str(signature).strip().encode("utf-8"))
 
 
 def verify_bearer(secret: str, header: str | None) -> bool:
@@ -80,7 +80,7 @@ def verify_bearer(secret: str, header: str | None) -> bool:
 	parts = str(header).split(" ", 1)
 	if len(parts) != 2 or parts[0] != "Bearer":
 		return False
-	return hmac.compare_digest(parts[1], secret)
+	return hmac.compare_digest(parts[1].encode("utf-8"), str(secret).encode("utf-8"))
 
 
 def parse_events(raw_body: bytes) -> list[dict]:

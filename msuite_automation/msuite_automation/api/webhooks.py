@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from functools import wraps
 
 import frappe
 from frappe.rate_limiter import rate_limit
@@ -66,7 +67,38 @@ def _find_enabled_trigger(hook_id: str):
 	return rows[0] if rows else None
 
 
+def _hook_from_query(fn):
+	"""Populate ``frappe.form_dict['hook']`` from the URL query string or return 404.
+
+	Args:
+		fn: Wrapped endpoint callable.
+
+	Returns:
+		Callable: Wrapper that enforces a non-empty ``hook`` query parameter before
+			rate limiting or body handling.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``frappe.form_dict['hook']`` or sets ``frappe.local.response['http_status_code'] = 404``.
+	"""
+
+	@wraps(fn)
+	def wrapper(*args, **kwargs):
+		req = frappe.request
+		query_args = getattr(req, "args", None) if req else None
+		hook_id = str(query_args.get("hook") or "").strip() if query_args else ""
+		if not hook_id:
+			return _error(404, "Not found")
+		frappe.form_dict["hook"] = hook_id
+		return fn(*args, **kwargs)
+
+	return wrapper
+
+
 @frappe.whitelist(allow_guest=True, methods=["POST"])
+@_hook_from_query
 @rate_limit(
 	limit=_ip_rate_limit,
 	seconds=RATE_LIMIT_WINDOW_SECONDS,
@@ -175,6 +207,7 @@ def receive() -> dict:
 				WEBHOOK_EVENT_STATUS_QUEUED,
 				update_modified=False,
 			)
+			frappe.db.commit()
 		event_names.append(event_name)
 
 	frappe.local.response["http_status_code"] = 202
