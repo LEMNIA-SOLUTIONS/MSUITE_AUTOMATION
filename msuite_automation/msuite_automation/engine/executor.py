@@ -20,7 +20,7 @@ from msuite_automation.msuite_automation.constants import (
 	SCHEDULE, SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP,
 	SKIP_REASON_ALREADY_SENT, STEP_OUTCOME_KEY, STEP_STATUS_ADDED, STEP_STATUS_ERROR, STEP_STATUS_SENT, STEP_STATUS_SKIPPED, STEP_STATUS_UPDATED,
 	STUCK_SWEEP_BATCH, SWITCH, UPDATE_FIELD, WAIT, WAIT_EVENT, WAIT_SIGNAL,
-	WEBHOOK_RETRY_DELAYS, outcome_of,
+	WEBHOOK_RETRY_DELAYS, WEBHOOK_RETRY_KIND, outcome_of,
 )
 from msuite_automation.msuite_automation.engine import channels
 from msuite_automation.msuite_automation.engine import steps as S
@@ -30,7 +30,7 @@ from msuite_automation.msuite_automation.engine.graph import Graph, switch_cases
 from msuite_automation.msuite_automation.engine.walker import advance, start_paths
 
 WAIT_UNITS = {"Minutes": "minutes", "Hours": "hours", "Days": "days"}
-RETRY_DELAYS = {"transient": (60, 300, 900), "limit": (1800,) * 48, "webhook": WEBHOOK_RETRY_DELAYS}
+RETRY_DELAYS = {"transient": (60, 300, 900), "limit": (1800,) * 48, WEBHOOK_RETRY_KIND: WEBHOOK_RETRY_DELAYS}
 STUCK_AFTER_MINUTES = 30  # RQ short jobs time out in minutes; a longer Running row means the worker died
 SCHEDULE_BATCH = 500  # names per page query
 DUE_BATCH = 500

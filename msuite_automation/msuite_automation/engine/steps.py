@@ -61,6 +61,7 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_IG_CONSENT_TEMPLATE,
 	SEND_IG_PUBLIC_REPLY,
 	SEND_NOTIFICATION,
+	SEND_WEBHOOK,
 	SEND_SMS,
 	SEND_WHATSAPP,
 	SKIP_REASON_ALREADY_IN_LIST,
@@ -582,4 +583,8 @@ def execute(ctx, step) -> StepOutcome:
 		from msuite_automation.msuite_automation.engine import notify
 
 		return notify.send_notification(ctx, step)
+	if step.step_type == SEND_WEBHOOK:
+		from msuite_automation.msuite_automation.engine import webhook
+
+		return webhook.send_webhook(ctx, step)
 	return step_skipped(f"unknown step type {step.step_type}")
