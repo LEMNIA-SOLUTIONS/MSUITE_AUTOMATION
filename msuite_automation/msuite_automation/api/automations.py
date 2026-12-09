@@ -431,7 +431,6 @@ def duplicate_automation(name: str) -> dict:
 	copy.title = f"{src.title} (copy)"
 	copy.disabled = 1
 	copy.flags[SKIP_MAPPING_CHECK_FLAG] = True
-	copy.flags.skip_webhook_provision = True
 	copy.flags.ignore_permlevel_for_fields = ["condition"]
 	for src_trig, copy_trig in zip(src.triggers or [], copy.triggers or []):
 		copy_trig.flags.ignore_permlevel_for_fields = ["condition"]
@@ -453,7 +452,11 @@ def duplicate_automation(name: str) -> dict:
 		copy_step.webhook_headers = copied_headers
 		copy_step.webhook_mappings = _copy_nested_mappings(src_step.get("webhook_mappings"))
 	copy.insert()
-	return {"name": copy.name}
+	result = {"name": copy.name}
+	new_secrets = copy.flags.get("new_webhook_secrets")
+	if new_secrets:
+		result["webhook_secrets"] = dict(new_secrets)
+	return result
 
 
 @frappe.whitelist(methods=["POST"])

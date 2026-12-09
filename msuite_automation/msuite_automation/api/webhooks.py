@@ -98,13 +98,13 @@ def _hook_from_query(fn):
 
 
 @frappe.whitelist(allow_guest=True, methods=["POST"])
-@_hook_from_query
 @rate_limit(
 	limit=_ip_rate_limit,
 	seconds=RATE_LIMIT_WINDOW_SECONDS,
 	methods=["POST"],
 	endpoint="msuite_automation.webhook_receive_ip",
 )
+@_hook_from_query
 @rate_limit(
 	key="hook",
 	ip_based=False,

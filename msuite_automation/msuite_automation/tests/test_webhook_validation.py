@@ -356,16 +356,17 @@ class TestWebhookValidation(unittest.TestCase):
 			),
 			HEADER_SECRET,
 		)
-		self.assertFalse(copy_doc.triggers[0].webhook_hook_id)
-		self.assertFalse(copy_doc.triggers[0].webhook_secret)
-		self.assertIsNone(
-			get_decrypted_password(
-				"Automation Trigger",
-				copy_doc.triggers[0].name,
-				"webhook_secret",
-				raise_exception=False,
-			)
+		copy_trig = copy_doc.triggers[0]
+		self.assertTrue(copy_trig.webhook_hook_id)
+		self.assertNotEqual(copy_trig.webhook_hook_id, TRIGGER_HOOK_ID)
+		copy_secret = get_decrypted_password(
+			"Automation Trigger",
+			copy_trig.name,
+			"webhook_secret",
 		)
+		self.assertTrue(copy_secret)
+		self.assertNotEqual(copy_secret, TRIGGER_SECRET)
+		self.assertEqual(dup_res.get("webhook_secrets"), {copy_trig.trigger_id: copy_secret})
 
 	def test_unauthorized_user_denied_on_get_save_duplicate(self):
 		"""User without Messaging Automation access is denied on get_automation, save_automation, duplicate_automation."""

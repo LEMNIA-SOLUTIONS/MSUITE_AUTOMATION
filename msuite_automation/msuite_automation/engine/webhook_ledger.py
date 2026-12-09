@@ -144,8 +144,8 @@ def finish(delivery_key: str, state: str, *, http_status: int | None = None, run
 		raise ValueError(f"Invalid delivery state: {state!r}")
 	frappe.db.sql(
 		f"update `tab{DOCTYPE}` set state=%s, http_status=%s, last_run=%s, finished_at=%s, modified=%s "
-		"where name=%s and state != %s",
-		(state, int(http_status or 0), run, now_datetime(), now_datetime(), delivery_key, WEBHOOK_STATE_SENT),
+		"where name=%s and state != %s and last_run=%s",
+		(state, int(http_status or 0), run, now_datetime(), now_datetime(), delivery_key, WEBHOOK_STATE_SENT, run),
 	)
 	frappe.db.commit()
 

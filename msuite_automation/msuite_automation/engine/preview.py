@@ -65,18 +65,24 @@ def dry_run(automation, doc, trigger_id=None) -> dict:
 def _dry_run(automation, doc, trigger_id):
 	trigger = trigger_row(automation, trigger_id, doc.get("doctype"))
 	ref = doc.get("name")
-	out = {"trigger_id": trigger.trigger_id if trigger else trigger_id,
+	vars_map = (
+		webhook_vars.extract_inbound_vars(trigger, doc)
+		if (trigger is not None and trigger.trigger_type == WEBHOOK_TRIGGER)
+		else {}
+	)
+	if getattr(doc, "flags", None) is not None:
+		doc.flags.automation_vars = dict(vars_map)
+	out = {
+		"trigger_id": trigger.trigger_id if trigger else trigger_id,
 		"trigger": _trigger_check(trigger, doc, automation),
 		"filters": _filters(automation, trigger, doc),
 		"already_ran": bool(automation.name and ref) and _already_ran(automation.name, automation.send_frequency, doc.get("doctype"), ref),
-		"variables": {},
-		"steps": [], "paths": []}
+		"variables": dict(vars_map),
+		"steps": [],
+		"paths": [],
+	}
 	if trigger is None:
 		return out
-	vars_map = webhook_vars.extract_inbound_vars(trigger, doc) if trigger.trigger_type == WEBHOOK_TRIGGER else {}
-	out["variables"] = dict(vars_map)
-	if getattr(doc, "flags", None) is not None:
-		doc.flags.automation_vars = dict(vars_map)
 	graph = Graph(automation.triggers, automation.steps, automation.edges)
 	ctx = frappe._dict(doc=doc, vars=vars_map)
 

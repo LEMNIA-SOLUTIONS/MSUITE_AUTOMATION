@@ -313,7 +313,9 @@ def get_available_variables(name: str | None = None, doc: str | None = None, nod
 	if doc:
 		try:
 			data = json.loads(doc) if isinstance(doc, str) else dict(doc)
-		except ValueError:
+		except (ValueError, TypeError):
+			return []
+		if not isinstance(data, dict):
 			return []
 		doc_name = name or data.get("name")
 		if doc_name and frappe.db.exists(DOCTYPE, doc_name):

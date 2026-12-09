@@ -496,3 +496,193 @@ class TestWebhookMappingFlow(unittest.TestCase):
 		)[0]
 		self.assertEqual(retried.status, C.RUN_STATUS_COMPLETED)
 		self.assertEqual(json.loads(retried.context).get("vars"), {"risk": 55})
+
+	def test_inbound_trigger_filter_on_var(self):
+		"""Inbound Webhook trigger filters on $var.<name> evaluate extracted payload variables in run_automation and simulate_inbound."""
+		auto_name = self._create_auto(
+			{
+				"doctype": C.DOCTYPE,
+				"title": f"{TITLE_PREFIX}InboundVarFilter",
+				"disabled": 0,
+				"send_frequency": C.EVERY_TIME,
+				"triggers": [
+					{
+						"trigger_id": "t1",
+						"trigger_type": C.WEBHOOK_TRIGGER,
+						"webhook_auth": C.WEBHOOK_AUTH_BEARER,
+						"webhook_mappings": [{"json_path": "order.tier", "variable_name": "tier"}],
+					}
+				],
+				"filters": [
+					{
+						"trigger_id": "t1",
+						"field": "$var.tier",
+						"operator": "=",
+						"value": "gold",
+					}
+				],
+				"steps": [
+					{
+						"step_id": "s_wh",
+						"step_type": C.SEND_WEBHOOK,
+						"webhook_method": "POST",
+						"webhook_url": WEBHOOK_URL,
+					}
+				],
+				"edges": [{"source_id": "t1", "source_handle": "", "target_id": "s_wh"}],
+			}
+		)
+		auto_doc = frappe.get_doc(C.DOCTYPE, auto_name)
+		trig = auto_doc.triggers[0]
+
+		gold_ev, _ = inbound_api.webhook_inbound.store_event(trig, {"order": {"tier": "gold"}}, "gold-1", {}, "127.0.0.1")
+		silver_ev, _ = inbound_api.webhook_inbound.store_event(trig, {"order": {"tier": "silver"}}, "silver-1", {}, "127.0.0.1")
+
+		gold_run = executor.run_automation(auto_name, trig.trigger_id, C.WEBHOOK_EVENT_DOCTYPE, gold_ev)
+		silver_run = executor.run_automation(auto_name, trig.trigger_id, C.WEBHOOK_EVENT_DOCTYPE, silver_ev)
+		self.assertTrue(gold_run)
+		self.assertIsNone(silver_run)
+
+		sim_gold = api.simulate_inbound(auto_name, "t1", json.dumps({"order": {"tier": "gold"}}))
+		sim_silver = api.simulate_inbound(auto_name, "t1", json.dumps({"order": {"tier": "silver"}}))
+		self.assertTrue(sim_gold["filters"]["passed"])
+		self.assertFalse(sim_silver["filters"]["passed"])
+
+	def test_nested_rows_and_auth_not_orphaned_on_resave_step_delete_or_doc_delete(self):
+		"""Re-saving via save_automation, deleting a step, and deleting the automation leave zero orphan nested rows or __Auth rows."""
+		from frappe.utils.password import get_decrypted_password
+
+		payload = {
+			"doctype": C.DOCTYPE,
+			"title": f"{TITLE_PREFIX}NoOrphans",
+			"disabled": 1,
+			"send_frequency": C.EVERY_TIME,
+			"triggers": [
+				{
+					"trigger_id": "t1",
+					"trigger_type": C.WEBHOOK_TRIGGER,
+					"webhook_auth": C.WEBHOOK_AUTH_BEARER,
+					"webhook_mappings": [{"json_path": "evt.id", "variable_name": "evt_id"}],
+				}
+			],
+			"steps": [
+				{
+					"step_id": "s1",
+					"step_type": C.SEND_WEBHOOK,
+					"webhook_method": "POST",
+					"webhook_url": WEBHOOK_URL,
+					"webhook_headers": [{"header_name": "X-Api-Key", "header_value": "secret-xyz"}],
+					"webhook_mappings": [{"json_path": "res.ok", "variable_name": "res_ok"}],
+				}
+			],
+			"edges": [{"source_id": "t1", "source_handle": "", "target_id": "s1"}],
+		}
+		auto_name = self._create_auto(payload)
+
+		def _counts_for(auto_doc):
+			step_names = [s.name for s in auto_doc.steps]
+			trig_names = [t.name for t in auto_doc.triggers]
+			all_hdrs = frappe.get_all(
+				"Automation Webhook Header",
+				filters={"parenttype": "Automation Step"},
+				fields=["name", "parent"],
+			)
+			all_maps = frappe.get_all(
+				"Automation Webhook Mapping",
+				fields=["name", "parent", "parenttype"],
+			)
+			return step_names, trig_names, all_hdrs, all_maps
+
+		# Re-save 3 times using masked get_automation output
+		for idx in range(3):
+			loaded = api.get_automation(auto_name)
+			loaded["title"] = f"{TITLE_PREFIX}NoOrphans-{idx}"
+			api.save_automation(json.dumps(loaded, default=str))
+
+		reloaded = frappe.get_doc(C.DOCTYPE, auto_name)
+		step_names, trig_names, all_hdrs, all_maps = _counts_for(reloaded)
+		# Every header row must belong to an existing step in DB (and exactly 1 for our step)
+		our_hdrs = [h for h in all_hdrs if h.parent in step_names]
+		self.assertEqual(len(our_hdrs), 1)
+		orphan_hdrs = [h for h in all_hdrs if not frappe.db.exists("Automation Step", h.parent)]
+		self.assertEqual(orphan_hdrs, [])
+		orphan_maps = [
+			m
+			for m in all_maps
+			if not frappe.db.exists(m.parenttype, m.parent)
+		]
+		self.assertEqual(orphan_maps, [])
+		self.assertEqual(
+			frappe.db.count("__Auth", {"doctype": "Automation Webhook Header", "name": our_hdrs[0].name}),
+			1,
+		)
+		self.assertEqual(
+			get_decrypted_password("Automation Webhook Header", our_hdrs[0].name, "header_value"),
+			"secret-xyz",
+		)
+
+		# Delete the step in a save: its nested rows and __Auth must go
+		hdr_name_before_step_del = our_hdrs[0].name
+		loaded = api.get_automation(auto_name)
+		loaded["steps"] = []
+		loaded["edges"] = []
+		api.save_automation(json.dumps(loaded, default=str))
+		self.assertFalse(frappe.db.exists("Automation Webhook Header", hdr_name_before_step_del))
+		self.assertEqual(
+			frappe.db.count("__Auth", {"doctype": "Automation Webhook Header", "name": hdr_name_before_step_del}),
+			0,
+		)
+		self.assertFalse(
+			frappe.db.exists("Automation Webhook Mapping", {"parenttype": "Automation Step", "parent": step_names[0]})
+		)
+
+		# Delete the automation: trigger nested rows must go too
+		reloaded_after_step_del = frappe.get_doc(C.DOCTYPE, auto_name)
+		trig_names_after = [t.name for t in reloaded_after_step_del.triggers]
+		trig_map_names = frappe.get_all(
+			"Automation Webhook Mapping",
+			filters={"parenttype": "Automation Trigger", "parent": ("in", trig_names_after)},
+			pluck="name",
+		)
+		self.assertEqual(len(trig_map_names), 1)
+		frappe.delete_doc(C.DOCTYPE, auto_name, ignore_permissions=True, force=True)
+		self.created_automations.remove(auto_name)
+		for mname in trig_map_names:
+			self.assertFalse(frappe.db.exists("Automation Webhook Mapping", mname))
+
+	def test_delete_orphan_webhook_rows_patch_idempotent(self):
+		"""delete_orphan_webhook_rows patch removes orphan header/mapping rows and __Auth entries and is idempotent."""
+		from frappe.utils.password import set_encrypted_password
+		from msuite_automation.patches.delete_orphan_webhook_rows import execute
+
+		orphan_hdr = frappe.get_doc(
+			{
+				"doctype": "Automation Webhook Header",
+				"parent": "NON-EXISTENT-STEP-999",
+				"parenttype": "Automation Step",
+				"parentfield": "webhook_headers",
+				"header_name": "X-Orphan",
+				"header_value": "orphan-secret",
+			}
+		).insert(ignore_permissions=True)
+		set_encrypted_password("Automation Webhook Header", orphan_hdr.name, "orphan-secret", fieldname="header_value")
+		orphan_map = frappe.get_doc(
+			{
+				"doctype": "Automation Webhook Mapping",
+				"parent": "NON-EXISTENT-TRIG-999",
+				"parenttype": "Automation Trigger",
+				"parentfield": "webhook_mappings",
+				"json_path": "a.b",
+				"variable_name": "v_orphan",
+			}
+		).insert(ignore_permissions=True)
+
+		execute()
+		self.assertFalse(frappe.db.exists("Automation Webhook Header", orphan_hdr.name))
+		self.assertFalse(frappe.db.exists("Automation Webhook Mapping", orphan_map.name))
+		self.assertEqual(
+			frappe.db.count("__Auth", {"doctype": "Automation Webhook Header", "name": orphan_hdr.name}),
+			0,
+		)
+		# Idempotent second run
+		execute()

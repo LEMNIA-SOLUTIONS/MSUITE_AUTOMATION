@@ -122,3 +122,17 @@ class TestApplyMappings(unittest.TestCase):
 		self.assertEqual(extract_response_vars(mappings, 200, {"Content-Type": "application/json"}, b"not-json"), {})
 		self.assertEqual(extract_response_vars(mappings, 400, {"Content-Type": "application/json"}, body), {})
 		self.assertEqual(extract_response_vars(mappings, 500, {"Content-Type": "application/json"}, body), {})
+
+
+class TestGetAvailableVariables(unittest.TestCase):
+	"""Verify get_available_variables handles malformed or non-object JSON safely."""
+
+	def test_get_available_variables_non_object_json_returns_empty(self):
+		"""Non-dict JSON inputs return [] without raising AttributeError."""
+		from unittest.mock import patch
+		from msuite_automation.msuite_automation.engine.webhook_vars import get_available_variables
+
+		with patch("frappe.has_permission", return_value=True):
+			for raw in ("[]", "123", '"x"', "null"):
+				with self.subTest(raw=raw):
+					self.assertEqual(get_available_variables(doc=raw, node_id="s1"), [])

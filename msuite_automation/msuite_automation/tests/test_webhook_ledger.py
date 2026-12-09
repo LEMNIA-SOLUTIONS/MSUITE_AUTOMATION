@@ -233,10 +233,10 @@ class TestWebhookLedger(unittest.TestCase):
 		"""finish stores the state, status and last run, and survives a rollback."""
 		key = _key("finish")
 		L.claim(key, run="RUN-1", **CLAIM_ARGS)
-		L.finish(key, C.WEBHOOK_STATE_FAILED, http_status=404, run="RUN-2")
+		L.finish(key, C.WEBHOOK_STATE_FAILED, http_status=404, run="RUN-1")
 		frappe.db.rollback()
 		row = _row(key)
-		self.assertEqual((row.state, row.http_status, row.last_run), (C.WEBHOOK_STATE_FAILED, 404, "RUN-2"))
+		self.assertEqual((row.state, row.http_status, row.last_run), (C.WEBHOOK_STATE_FAILED, 404, "RUN-1"))
 		self.assertIsNotNone(frappe.db.get_value(C.WEBHOOK_DELIVERY_DOCTYPE, key, "finished_at"))
 
 	def test_finish_rejects_sending_and_unknown_states(self):
@@ -270,12 +270,28 @@ class TestWebhookLedger(unittest.TestCase):
 		for key, step, run in ((sent_first, "a", "RUN-1"), (sent_last, "b", "RUN-0"), (failed, "c", "RUN-1"), (other, "d", "RUN-9")):
 			L.claim(key, run=run, **{**CLAIM_ARGS, "step_id": step})
 		L.finish(sent_first, C.WEBHOOK_STATE_SENT, http_status=200, run="RUN-1")
+		L.finish(sent_last, C.WEBHOOK_STATE_FAILED, http_status=503, run="RUN-0")
+		L.claim(sent_last, run="RUN-1", **{**CLAIM_ARGS, "step_id": "b"})
 		L.finish(sent_last, C.WEBHOOK_STATE_SENT, http_status=200, run="RUN-1")
 		L.finish(failed, C.WEBHOOK_STATE_FAILED, http_status=400, run="RUN-1")
 		L.finish(other, C.WEBHOOK_STATE_SENT, http_status=200, run="RUN-9")
 		self.assertEqual(L.sent_step_ids("RUN-1"), frozenset({"a", "b"}))
 		self.assertEqual(L.sent_step_ids("RUN-NONE"), frozenset())
 		self.assertEqual(L.sent_step_ids(""), frozenset())
+
+	def test_stale_worker_cannot_overwrite_reclaimed_row(self):
+		"""A stale worker finishing after another run reclaimed the row cannot overwrite last_run or state."""
+		key = _key("stale_owner")
+		L.claim(key, run="RUN-1", **CLAIM_ARGS)
+		_set(key, claimed_at=add_to_date(now_datetime(), seconds=-(C.WEBHOOK_SENDING_STALE_SECONDS + 60)))
+		reclaim = L.claim(key, run="RUN-2", is_user_retry=True, **CLAIM_ARGS)
+		self.assertTrue(reclaim.granted)
+		L.finish(key, C.WEBHOOK_STATE_FAILED, http_status=500, run="RUN-1")
+		row = _row(key)
+		self.assertEqual((row.state, row.last_run), (C.WEBHOOK_STATE_SENDING, "RUN-2"))
+		L.finish(key, C.WEBHOOK_STATE_SENT, http_status=200, run="RUN-2")
+		row = _row(key)
+		self.assertEqual((row.state, row.last_run), (C.WEBHOOK_STATE_SENT, "RUN-2"))
 
 	# ── redis independence and registration ────────────────────────────────
 	def test_ledger_does_not_depend_on_the_redis_lock(self):

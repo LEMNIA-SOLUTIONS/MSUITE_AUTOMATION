@@ -329,7 +329,8 @@ def _passes(automation, trigger, doc) -> bool:
 	if not rules_pass(rules, trigger.filter_logic or "All", doc):
 		return False
 	if trigger.condition and trigger.trigger_type != SCHEDULE:
-		return bool(frappe.safe_eval(trigger.condition, get_safe_globals(), {"doc": doc.as_dict()}))
+		vars_ctx = dict(getattr(getattr(doc, "flags", None), "automation_vars", None) or {})
+		return bool(frappe.safe_eval(trigger.condition, get_safe_globals(), {"doc": doc.as_dict(), "vars": vars_ctx}))
 	return True
 
 
@@ -749,7 +750,20 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 			)
 			skipped_run.insert(ignore_permissions=True, ignore_links=True)
 			return skipped_run.name
-		if doc is None or (not skip_checks and not _passes(automation, trigger, doc)):
+		if doc is None:
+			return None
+		if vars is not None:
+			initial_vars = dict(vars)
+		elif retry_of:
+			old_ctx = _json(frappe.db.get_value(RUN_DOCTYPE, retry_of, "context"), {})
+			initial_vars = dict(old_ctx.get("vars") or {}) if isinstance(old_ctx, dict) else {}
+		elif trigger.trigger_type == WEBHOOK_TRIGGER:
+			initial_vars = webhook_vars.extract_inbound_vars(trigger, doc)
+		else:
+			initial_vars = {}
+		if getattr(doc, "flags", None) is not None:
+			doc.flags.automation_vars = dict(initial_vars)
+		if not skip_checks and not _passes(automation, trigger, doc):
 			return None
 		ref_name = docname or getattr(doc, "name", None)
 		if not skip_checks and _already_ran(name, automation.send_frequency, doctype, ref_name):
@@ -773,15 +787,6 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 				return None
 			claim_key = key
 		resolved_event_version = str(event_version) if event_version is not None else _compute_event_version(trigger, doc)
-		if vars is not None:
-			initial_vars = dict(vars)
-		elif retry_of:
-			old_ctx = _json(frappe.db.get_value(RUN_DOCTYPE, retry_of, "context"), {})
-			initial_vars = dict(old_ctx.get("vars") or {}) if isinstance(old_ctx, dict) else {}
-		elif trigger.trigger_type == WEBHOOK_TRIGGER:
-			initial_vars = webhook_vars.extract_inbound_vars(trigger, doc)
-		else:
-			initial_vars = {}
 		ctx_data = {
 			"value": value,
 			"discriminator": discriminator,

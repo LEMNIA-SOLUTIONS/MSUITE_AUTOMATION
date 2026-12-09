@@ -189,9 +189,6 @@ class MessagingAutomation(Document):
 				frappe.ValidationError,
 			)
 
-		if self.flags.get("skip_webhook_provision"):
-			return
-
 		if not str(t.get("webhook_hook_id") or "").strip():
 			t.webhook_hook_id = self._generate_unique_hook_id(t.name)
 
@@ -666,6 +663,35 @@ class MessagingAutomation(Document):
 			for parent_row in parent_rows:
 				setattr(parent_row, spec["parentfield"], by_parent.get(parent_row.name, []))
 
+	def before_save(self):
+		"""Capture existing step and trigger row names before Frappe replaces child rows.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Stores existing parent row names on ``self.flags._prev_nested_parents``.
+		"""
+		if self.is_new():
+			self.flags._prev_nested_parents = {}
+			return
+		prev: dict[str, set[str]] = {}
+		for parenttype in {spec["parenttype"] for spec in _NESTED_TABLES}:
+			prev[parenttype] = set(
+				frappe.get_all(
+					parenttype,
+					filters={"parent": self.name, "parenttype": self.doctype},
+					pluck="name",
+				)
+			)
+		self.flags._prev_nested_parents = prev
+
 	def _sync_nested_tables(self):
 		"""Persist nested child tables (webhook headers and mappings) for triggers and steps.
 
@@ -710,6 +736,8 @@ class MessagingAutomation(Document):
 				)
 				for old_name in old_names:
 					frappe.delete_doc(spec["doctype"], old_name, ignore_permissions=True, force=True)
+				if old_names and pw_fields:
+					frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", old_names)})
 				saved_rows = []
 				for idx, row_data in enumerate(resolved, start=1):
 					cdoc = frappe.get_doc(
@@ -725,6 +753,25 @@ class MessagingAutomation(Document):
 					cdoc.insert(ignore_permissions=True)
 					saved_rows.append(cdoc)
 				setattr(parent_row, spec["parentfield"], saved_rows)
+
+			# Remove nested rows belonging to step/trigger rows replaced or deleted during this save.
+			prev_names = (self.flags.get("_prev_nested_parents") or {}).get(spec["parenttype"], set())
+			current_names = {r.name for r in (getattr(self, spec["parent_attr"], None) or []) if r.name}
+			removed_names = list(prev_names - current_names)
+			if removed_names:
+				stale_rows = frappe.get_all(
+					spec["doctype"],
+					filters={
+						"parent": ("in", removed_names),
+						"parenttype": spec["parenttype"],
+						"parentfield": spec["parentfield"],
+					},
+					pluck="name",
+				)
+				for stale_name in stale_rows:
+					frappe.delete_doc(spec["doctype"], stale_name, ignore_permissions=True, force=True)
+				if stale_rows and pw_fields:
+					frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", stale_rows)})
 
 	def _delete_nested_tables(self):
 		"""Delete nested child rows (webhook headers and mappings) when the automation is trashed.
@@ -756,6 +803,8 @@ class MessagingAutomation(Document):
 			)
 			for old_name in old_names:
 				frappe.delete_doc(spec["doctype"], old_name, ignore_permissions=True, force=True)
+			if old_names and spec["password_fields"]:
+				frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", old_names)})
 
 	def on_update(self):
 		self._sync_nested_tables()

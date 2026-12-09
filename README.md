@@ -78,7 +78,7 @@ These endpoints return the value directly. They do not use the `{ok, data, error
 | `get_automation` | GET | `name` | The document with all child tables. |
 | `save_automation` | POST | `doc` (JSON). Include `name` to update. | `{"name": ...}` (plus `"webhook_secrets": {<trigger_id>: <secret>}` when new `Webhook` secrets are created) |
 | `toggle_automation` | POST | `name`, `enabled` (`1` or `0`) | `{"name": ..., "disabled": 0 or 1}` |
-| `duplicate_automation` | POST | `name` | `{"name": <copy>}`. The copy is off and titled "<title> (copy)". |
+| `duplicate_automation` | POST | `name` | `{"name": <copy>}` (plus `"webhook_secrets": {trigger_id: secret}` when Webhook triggers are provisioned with fresh hook IDs and secrets). The copy is off and titled "<title> (copy)". |
 | `delete_automation` | POST | `name` | `{"name": ...}` |
 | `bulk_delete_automations` | POST | `names` (list) | `{"deleted": [...], "failed": [{"name", "error"}]}` |
 | `get_runs` | GET | `name`, `limit` (default `RUN_LIST_DEFAULT_LIMIT` = 10, at most `RUN_LIST_MAX_LIMIT` = 50) | Runs, newest first: `name`, `status`, `trigger_id`, `reference_doctype`, `reference_name`, `creation`, `resume_at`, `sent_count`, `log`, `error`, `delivery_failed`. |
@@ -256,8 +256,8 @@ curl -X POST 'https://<site>/api/method/msuite_automation.msuite_automation.api.
 ```
 
 - Success response: HTTP `202` with body `{"message": {"events": ["AWE-..."]}}`.
-- Error status codes: `400` (invalid UTF-8, invalid JSON, `[]`, `null`, scalar, non-object array item, or over `100` items), `401` (missing or invalid auth), `404` (missing, unknown, or disabled hook), `413` (body over `1048576` bytes), `429` (rate limit exceeded), `503` (hash-dedupe lock timeout).
-- Deduplication: single-object requests check `X-MSuite-Delivery-Id`, then `webhook_dedupe_path` (arrays skip the header and check `webhook_dedupe_path`), truncated to `140` characters and unique per `(hook_id, delivery_id)`. Requests without an explicit ID deduplicate by SHA-256 of the serialized item within `300` seconds (`WEBHOOK_INBOUND_DEDUPE_WINDOW_SECONDS`).
+- Error status codes: `400` (invalid UTF-8, invalid JSON, `[]`, `null`, scalar, non-object array item, or over `100` items), `401` (missing or invalid auth), `404` (missing, unknown, or disabled hook), `413` (body over `1048576` bytes), `429` (rate limit exceeded), `503` (hash-dedupe lock timeout). Operators should also cap request size at the reverse proxy (for example nginx `client_max_body_size`) because Frappe reads the full request body before the receiver runs.
+- Deduplication: single-object requests check `X-MSuite-Delivery-Id`, then `webhook_dedupe_path` (arrays skip the header and check `webhook_dedupe_path`), truncated to `140` characters and unique per `(hook_id, delivery_id)`. Requests without an explicit ID deduplicate by SHA-256 of the serialized item within `600` seconds (`WEBHOOK_INBOUND_DEDUPE_WINDOW_SECONDS`).
 - Rate limits (configurable in `site_config.json`): `msuite_webhook_inbound_rate_per_ip` (default `120` per minute) and `msuite_webhook_inbound_rate_per_hook` (default `600` per minute).
 - Helpers: `get_inbound_webhook_info(name, trigger_id)` returns the URL, auth mode, last `20` events, and a `curl` command. `simulate_inbound(name, trigger_id, payload)` runs a dry run without creating an event or run.
 

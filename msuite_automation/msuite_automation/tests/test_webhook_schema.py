@@ -42,7 +42,7 @@ class TestWebhookSchema(unittest.TestCase):
 		self.assertEqual(C.WEBHOOK_INBOUND_MAX_BYTES, 1048576)
 		self.assertEqual(C.WEBHOOK_INBOUND_MAX_BATCH, 100)
 		self.assertEqual(C.WEBHOOK_INBOUND_MAX_SKEW_MS, 300000)
-		self.assertEqual(C.WEBHOOK_INBOUND_DEDUPE_WINDOW_SECONDS, 300)
+		self.assertEqual(C.WEBHOOK_INBOUND_DEDUPE_WINDOW_SECONDS, 600)
 		self.assertEqual(C.WEBHOOK_INBOUND_RATE_PER_IP, 120)
 		self.assertEqual(C.WEBHOOK_INBOUND_RATE_PER_HOOK, 600)
 		self.assertTrue(isinstance(C.WEBHOOK_INBOUND_RATE_PER_IP_KEY, str) and C.WEBHOOK_INBOUND_RATE_PER_IP_KEY)

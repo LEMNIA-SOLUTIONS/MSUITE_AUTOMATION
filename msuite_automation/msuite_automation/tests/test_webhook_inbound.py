@@ -757,6 +757,7 @@ class TestReceiveThroughFrappeRequestParsing(_WebhookInboundTestBase):
 		headers: dict | None = None,
 		content_type: str = "application/json",
 		ip: str = "203.0.113.9",
+		cache: FakeCache | None = None,
 	) -> tuple[int, dict]:
 		"""Build a real Werkzeug Request, run frappe.app.make_form_dict, and call receive()."""
 		prev_user = frappe.session.user
@@ -775,7 +776,7 @@ class TestReceiveThroughFrappeRequestParsing(_WebhookInboundTestBase):
 		frappe.local.response = frappe._dict()
 		frappe.local.request_ip = ip
 		try:
-			with patch("frappe.rate_limiter.frappe.cache", FakeCache()):
+			with patch("frappe.rate_limiter.frappe.cache", cache or FakeCache()):
 				out = webhook_api.receive()
 			status = frappe.local.response.get("http_status_code", 200)
 			return status, out
@@ -882,3 +883,43 @@ class TestReceiveThroughFrappeRequestParsing(_WebhookInboundTestBase):
 		)
 		self.assertEqual(st_br_na, 401)
 		self.assertEqual(body_br_na, body_std)
+
+	def test_rate_limit_applies_when_hook_query_missing(self):
+		"""Per-IP rate limit still counts and blocks requests when ?hook= is omitted."""
+		fake_cache = FakeCache()
+		limit = 3
+		with patch(
+			"msuite_automation.msuite_automation.api.webhooks.get_int_conf",
+			side_effect=lambda k, d, **kw: limit if k == C.WEBHOOK_INBOUND_RATE_PER_IP_KEY else d,
+		):
+			for _ in range(limit):
+				st, _ = self._call_receive_real(None, b'{"x":1}', ip="198.51.100.77", cache=fake_cache)
+				self.assertEqual(st, 404)
+			with self.assertRaises(frappe.RateLimitExceededError):
+				self._call_receive_real(None, b'{"x":1}', ip="198.51.100.77", cache=fake_cache)
+
+	def test_dedupe_future_skewed_timestamp_across_five_minutes(self):
+		"""A request signed +4m in the future and replayed +5m01s later deduplicates to the same event."""
+		name, hook_id, secret = self._create_webhook_automation("dedupe-skew-future")
+		body = b'{"skew":"future"}'
+		t0_dt = now_datetime()
+		t0_ms = int(t0_dt.timestamp() * 1000)
+		signed_hdrs = self._sign_headers(secret, body, ts_ms=t0_ms + 240_000)
+
+		with (
+			patch("msuite_automation.msuite_automation.api.webhooks.time.time", return_value=t0_ms / 1000.0),
+			patch("msuite_automation.msuite_automation.engine.webhook_inbound.now_datetime", return_value=t0_dt),
+		):
+			st1, out1 = self._call_receive(hook_id, body, signed_hdrs)
+		self.assertEqual(st1, 202)
+
+		t1_dt = add_to_date(t0_dt, seconds=301)
+		t1_ms = int(t1_dt.timestamp() * 1000)
+		with (
+			patch("msuite_automation.msuite_automation.api.webhooks.time.time", return_value=t1_ms / 1000.0),
+			patch("msuite_automation.msuite_automation.engine.webhook_inbound.now_datetime", return_value=t1_dt),
+		):
+			st2, out2 = self._call_receive(hook_id, body, signed_hdrs)
+		self.assertEqual(st2, 202)
+		self.assertEqual(out1["events"], out2["events"])
+		self.assertEqual(frappe.db.count(C.WEBHOOK_EVENT_DOCTYPE, {"automation": name}), 1)
