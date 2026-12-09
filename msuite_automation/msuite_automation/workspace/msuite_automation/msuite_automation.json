@@ -1,0 +1,81 @@
+{
+ "charts": [],
+ "content": "[{\"id\":\"hdr-1\",\"type\":\"header\",\"data\":{\"text\":\"<span class=\\\"h4\\\"><b>MSuite Automation</b></span>\",\"col\":12}},{\"id\":\"sc-1\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Messaging Automation\",\"col\":6}},{\"id\":\"sc-2\",\"type\":\"shortcut\",\"data\":{\"shortcut_name\":\"Messaging Automation Run\",\"col\":6}},{\"id\":\"sp-1\",\"type\":\"spacer\",\"data\":{\"col\":12}},{\"id\":\"card-1\",\"type\":\"card\",\"data\":{\"card_name\":\"Automations\",\"col\":12}}]",
+ "creation": "2026-12-09 12:00:00.000000",
+ "custom_blocks": [],
+ "docstatus": 0,
+ "doctype": "Workspace",
+ "for_user": "",
+ "hide_custom": 0,
+ "icon": "workflow",
+ "idx": 0,
+ "is_hidden": 0,
+ "label": "MSuite Automation",
+ "links": [
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Automations",
+   "link_count": 0,
+   "onboard": 0,
+   "type": "Card Break"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Messaging Automation",
+   "link_count": 0,
+   "link_to": "Messaging Automation",
+   "link_type": "DocType",
+   "onboard": 1,
+   "type": "Link"
+  },
+  {
+   "hidden": 0,
+   "is_query_report": 0,
+   "label": "Messaging Automation Run",
+   "link_count": 0,
+   "link_to": "Messaging Automation Run",
+   "link_type": "DocType",
+   "onboard": 0,
+   "type": "Link"
+  }
+ ],
+ "modified": "2026-12-09 12:00:00.000000",
+ "modified_by": "Administrator",
+ "module": "MSuite Automation",
+ "name": "MSuite Automation",
+ "owner": "Administrator",
+ "public": 1,
+ "roles": [
+  {
+   "role": "System Manager"
+  },
+  {
+   "role": "MSuite Admin"
+  },
+  {
+   "role": "WhatsApp Manager"
+  },
+  {
+   "role": "WhatsApp User"
+  }
+ ],
+ "shortcuts": [
+  {
+   "color": "Grey",
+   "doc_view": "List",
+   "label": "Messaging Automation",
+   "link_to": "Messaging Automation",
+   "type": "DocType"
+  },
+  {
+   "color": "Grey",
+   "doc_view": "List",
+   "label": "Messaging Automation Run",
+   "link_to": "Messaging Automation Run",
+   "type": "DocType"
+  }
+ ],
+ "title": "MSuite Automation"
+}

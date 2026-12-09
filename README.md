@@ -2,6 +2,11 @@
 
 MSuite Automation for the MSuite platform: event triggers, filters, multi-step actions, and visual workflow execution.
 
+#### Desk Workspace (Backend-only installs)
+- Ships the `MSuite Automation` Desk Workspace (`msuite_automation/workspace/msuite_automation/msuite_automation.json`) so backend-only installs without `msuite_frontend` can navigate directly in Frappe Desk.
+- Links `Messaging Automation` and `Messaging Automation Run` (`Automation Event Outbox` remains Admin-only per `msuite_core.services.permissions.roles`).
+- Visible to `System Manager`, `MSuite Admin`, `WhatsApp Manager`, and `WhatsApp User`. No custom reports are shipped.
+
 #### Features & Permissions
 - **Automation Condition Edit Permissions**: `get_condition_edit_access` validates role write access, document ownership (for specific automations), and permlevel 1 permissions before allowing condition modifications.
 - **Target & Account Row-Level Access (H20, H21)**: `save_automation` and `MessagingAutomation.validate` verify `read` permission on every trigger's `reference_doctype` (and `reference_name` if set) and authorize configured `sms_account` values (including step overrides, or the default `SMS Account` for unnamed `Send SMS` steps) via `authorize_account`. At runtime, `executor._load_doc` checks `frappe.has_permission(doctype, "read", doc=doc, user=automation.owner)` and marks denied runs `Skipped` with reason `owner_cannot_read_target`; `notify.render_notify`, `channels.render_sms`, and `channels.render_email` omit fields whose `permlevel` the owner cannot read; `channels.send_sms` resolves and authorizes the named or default SMS Account for `automation.owner` before rendering or sending.
@@ -105,7 +110,7 @@ These endpoints return the value directly. They do not use the `{ok, data, error
 }
 ```
 
-The full field reference, with every trigger and step field, is in `docs/flavorz-msuite-api-for-sagar.md` in the workspace root.
+The full field reference, with every trigger and step field, is in section 22.5 of `docs/MSUITE_SYSTEM_GUIDE.md` in the workspace root.
 
 ### Broadcast Integration
 
