@@ -679,6 +679,7 @@ def retry_run(run_name: str) -> dict:
 		phone=ctx.get("phone"),
 		retry=True,
 		retry_of=run.name,
+		event_version=ctx.get("event_version"),
 	)
 	return {"name": new_name}
 
