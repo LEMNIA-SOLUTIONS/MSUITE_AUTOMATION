@@ -46,9 +46,10 @@ from msuite_automation.msuite_automation.constants import (
 	WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TRIGGER,
 	outcome_of, step_skipped,
 )
-from msuite_automation.msuite_automation.engine import preview, webhook
+from msuite_automation.msuite_automation.engine import preview, webhook, webhook_vars
 from msuite_automation.msuite_automation.engine.filters import VIRTUAL_FIELD_RESOLVERS
 from msuite_automation.msuite_automation.engine.webhook_request import WebhookRequestError, build_request
+from msuite_automation.msuite_automation.engine.webhook_vars import get_available_variables
 from msuite_core.services.permissions.checks import check_create, check_delete, check_read, check_write
 from msuite_core.utils.config import get_int_conf
 
@@ -272,6 +273,28 @@ def _extract_stored_webhook_secrets(doc) -> tuple[dict[str, str], dict[tuple[str
 	return step_secrets, header_secrets, trigger_secrets
 
 
+def _clean_nested_rows(rows: list | None) -> list[dict]:
+	"""Strip Frappe child metadata fields from nested table dicts."""
+	return [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in (rows or []) if isinstance(row, dict)]
+
+
+def _serialize_nested_rows(rows: list | None) -> list[dict]:
+	"""Convert nested child Document/dict rows to plain dicts for API responses."""
+	return [r.as_dict() if hasattr(r, "as_dict") else dict(r) for r in (rows or [])]
+
+
+def _copy_nested_mappings(rows: list | None) -> list[dict]:
+	"""Copy Automation Webhook Mapping rows without Frappe parent/name metadata."""
+	return [
+		{
+			"json_path": row.get("json_path") or "",
+			"variable_name": row.get("variable_name") or "",
+			"fallback_value": row.get("fallback_value") or "",
+		}
+		for row in (rows or [])
+	]
+
+
 def _restore_masked_webhook_secrets(
 	data: dict,
 	step_secrets: dict[str, str],
@@ -293,26 +316,30 @@ def _restore_masked_webhook_secrets(
 		None.
 
 	Side Effects:
-		Mutates ``data`` in place and strips ``CHILD_SKIP_FIELDS`` from nested ``webhook_headers`` rows.
+		Mutates ``data`` in place and strips ``CHILD_SKIP_FIELDS`` from nested ``webhook_headers``
+		and ``webhook_mappings`` rows.
 	"""
 	for st in data.get("steps") or []:
 		sid = st.get("step_id")
 		if _is_secret_mask(st.get("webhook_signing_secret")):
 			st["webhook_signing_secret"] = step_secrets.get(sid, "") if sid else ""
 		clean_headers = []
-		for hdr in st.get("webhook_headers") or []:
-			clean_hdr = {k: v for k, v in hdr.items() if k not in CHILD_SKIP_FIELDS}
+		for clean_hdr in _clean_nested_rows(st.get("webhook_headers")):
 			hname = str(clean_hdr.get("header_name") or "").strip().lower()
 			if _is_secret_mask(clean_hdr.get("header_value")):
 				clean_hdr["header_value"] = header_secrets.get((sid, hname), "") if (sid and hname) else ""
 			clean_headers.append(clean_hdr)
 		if "webhook_headers" in st:
 			st["webhook_headers"] = clean_headers
+		if "webhook_mappings" in st:
+			st["webhook_mappings"] = _clean_nested_rows(st.get("webhook_mappings"))
 
 	for trig in data.get("triggers") or []:
 		tid = trig.get("trigger_id")
 		if _is_secret_mask(trig.get("webhook_secret")):
 			trig["webhook_secret"] = trigger_secrets.get(tid, "") if tid else ""
+		if "webhook_mappings" in trig:
+			trig["webhook_mappings"] = _clean_nested_rows(trig.get("webhook_mappings"))
 
 
 @frappe.whitelist()
@@ -322,10 +349,10 @@ def get_automation(name: str) -> dict:
 	doc.apply_fieldlevel_read_permissions()
 	data = doc.as_dict()
 	for st_doc, st_dict in zip(doc.steps or [], data.get("steps") or []):
-		st_dict["webhook_headers"] = [
-			h.as_dict() if hasattr(h, "as_dict") else dict(h)
-			for h in (st_doc.get("webhook_headers") or [])
-		]
+		st_dict["webhook_headers"] = _serialize_nested_rows(st_doc.get("webhook_headers"))
+		st_dict["webhook_mappings"] = _serialize_nested_rows(st_doc.get("webhook_mappings"))
+	for trig_doc, trig_dict in zip(doc.triggers or [], data.get("triggers") or []):
+		trig_dict["webhook_mappings"] = _serialize_nested_rows(trig_doc.get("webhook_mappings"))
 	return _mask_webhook_secrets(data)
 
 
@@ -407,11 +434,12 @@ def duplicate_automation(name: str) -> dict:
 	copy.flags[SKIP_MAPPING_CHECK_FLAG] = True
 	copy.flags.skip_webhook_provision = True
 	copy.flags.ignore_permlevel_for_fields = ["condition"]
-	for t in copy.triggers:
-		t.flags.ignore_permlevel_for_fields = ["condition"]
-		if t.trigger_type == WEBHOOK_TRIGGER:
-			t.webhook_hook_id = ""
-			t.webhook_secret = ""
+	for src_trig, copy_trig in zip(src.triggers or [], copy.triggers or []):
+		copy_trig.flags.ignore_permlevel_for_fields = ["condition"]
+		if copy_trig.trigger_type == WEBHOOK_TRIGGER:
+			copy_trig.webhook_hook_id = ""
+			copy_trig.webhook_secret = ""
+		copy_trig.webhook_mappings = _copy_nested_mappings(src_trig.get("webhook_mappings"))
 	for src_step, copy_step in zip(src.steps or [], copy.steps or []):
 		step_secret = src_step.get_password("webhook_signing_secret", raise_exception=False)
 		if step_secret:
@@ -424,6 +452,7 @@ def duplicate_automation(name: str) -> dict:
 				"header_value": hdr_secret or "",
 			})
 		copy_step.webhook_headers = copied_headers
+		copy_step.webhook_mappings = _copy_nested_mappings(src_step.get("webhook_mappings"))
 	copy.insert()
 	return {"name": copy.name}
 
@@ -811,9 +840,10 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 			"response": None,
 			"verdict": "blocked",
 			"error": f"URL not allowed: {err}",
+			"variables": {},
 		}
 
-	status, body, error = None, b"", None
+	status, _response_headers, body, error = None, {}, b"", None
 	started = time.monotonic()
 	try:
 		status, _response_headers, body = webhook.request_capped(
@@ -831,6 +861,11 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 
 	duration_ms = int((time.monotonic() - started) * webhook.MS_PER_SECOND)
 	verdict = webhook.classify_result(status, error)
+	variables = (
+		webhook_vars.extract_response_vars(step.get("webhook_mappings") or [], status, _response_headers, body)
+		if verdict == "sent"
+		else {}
+	)
 	response_info = None
 	if status is not None or body:
 		text = (body or b"")[: WEBHOOK_LOG_RESPONSE_CHARS * webhook.UTF8_BYTES_PER_CHAR].decode(
@@ -846,6 +881,7 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 		"response": response_info,
 		"verdict": verdict,
 		"error": None if verdict == "sent" else webhook._reason(status, error),
+		"variables": variables,
 	}
 
 
@@ -1238,6 +1274,7 @@ def retry_run(run_name: str) -> dict:
 		retry=True,
 		retry_of=run.name,
 		event_version=ctx.get("event_version"),
+		vars=ctx.get("vars"),
 	)
 	return {"name": new_name}
 

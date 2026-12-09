@@ -24,7 +24,7 @@ from msuite_automation.msuite_automation.constants import (
 )
 from msuite_automation.msuite_automation.engine import channels
 from msuite_automation.msuite_automation.engine import steps as S
-from msuite_automation.msuite_automation.engine import webhook_ledger
+from msuite_automation.msuite_automation.engine import webhook_ledger, webhook_vars
 from msuite_automation.msuite_automation.engine.event_check import event_met, wait_key
 from msuite_automation.msuite_automation.engine.filters import field_value, normalize, rules_pass
 from msuite_automation.msuite_automation.engine.graph import Graph, switch_cases
@@ -67,7 +67,7 @@ def enqueue_safely(method, **kwargs) -> None:
 	frappe.db.after_commit.add(enqueue_call)
 
 
-def enqueue_run(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None, event_version: str | None = None):
+def enqueue_run(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None, event_version: str | None = None, vars: dict | None = None):
 	"""Record a trigger event in the outbox and queue its delivery after commit.
 
 	Inserts an Automation Event Outbox row in the caller's transaction so it commits
@@ -99,7 +99,7 @@ def enqueue_run(name, trigger_id, doctype, docname, value="", discriminator="", 
 	"""
 	payload = dict(name=name, trigger_id=trigger_id, doctype=doctype, docname=docname, value=value,
 		discriminator=discriminator, doc_dict=doc_dict, skip_checks=skip_checks, phone=phone, retry=retry,
-		retry_of=retry_of, event_version=event_version)
+		retry_of=retry_of, event_version=event_version, vars=vars)
 	row = frappe.get_doc({"doctype": OUTBOX_DOCTYPE, "status": OUTBOX_STATUS_PENDING, "payload": json.dumps(payload, default=str)}).insert(ignore_permissions=True)
 	enqueue_safely(DELIVER_OUTBOX_PATH, queue=QUEUE_SHORT,
 		job_id=f"{OUTBOX_JOB_PREFIX}:{row.name}", deduplicate=True, outbox=row.name)
@@ -379,6 +379,8 @@ def _node_executor(automation, graph, ctx, log):
 	"""
 	def execute(path, node_id):
 		step = graph.steps[node_id]
+		if getattr(ctx.doc, "flags", None) is not None:
+			ctx.doc.flags.automation_vars = dict(ctx.get("vars") or {})
 		entry = {"path_id": path["path_id"], "node_id": node_id, "step_id": node_id, "step_type": step.step_type, "at": str(now_datetime())}
 		log.append(entry)
 		if step.step_type == WAIT:
@@ -662,16 +664,19 @@ def _walk(automation, run, doc, ctx_data, paths):
 		run_started_at=getattr(run, "creation", None), run=getattr(run, "name", None),
 		already_sent_nodes=_sent_nodes(ctx_data.get("retry_of")),
 		event_version=ctx_data.get("event_version"),
-		is_user_retry=bool(ctx_data.get("retry_of")))
+		is_user_retry=bool(ctx_data.get("retry_of")),
+		vars=dict(ctx_data.get("vars") or {}))
 	counter = itertools.count(len(paths) + 1)
 	paths = advance(graph, paths, _node_executor(automation, graph, ctx, log), lambda: f"p{next(counter)}")
+	ctx_data["vars"] = dict(ctx.get("vars") or {})
+	run.context = json.dumps(ctx_data, default=str)
 	log.extend({"path_id": p["path_id"], "node_id": p["node_id"], "step_id": p["node_id"], "result": "error", "error": p.pop("error"),
 		STEP_OUTCOME_KEY: STEP_STATUS_ERROR,
 		"at": str(now_datetime())} for p in paths if p.get("error"))
 	_persist(run, paths, log)
 
 
-def run_automation(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None, idempotency_key: str | None = None, event_version: str | None = None):
+def run_automation(name, trigger_id, doctype, docname, value="", discriminator="", doc_dict=None, skip_checks=False, phone=None, retry=False, retry_of: str | None = None, idempotency_key: str | None = None, event_version: str | None = None, vars: dict | None = None):
 	"""Run one automation for one record.
 
 	``retry=True`` marks a user-requested retry of a failed run, which does not
@@ -768,12 +773,22 @@ def run_automation(name, trigger_id, doctype, docname, value="", discriminator="
 				return None
 			claim_key = key
 		resolved_event_version = str(event_version) if event_version is not None else _compute_event_version(trigger, doc)
+		if vars is not None:
+			initial_vars = dict(vars)
+		elif retry_of:
+			old_ctx = _json(frappe.db.get_value(RUN_DOCTYPE, retry_of, "context"), {})
+			initial_vars = dict(old_ctx.get("vars") or {}) if isinstance(old_ctx, dict) else {}
+		elif trigger.trigger_type == WEBHOOK_TRIGGER:
+			initial_vars = webhook_vars.extract_inbound_vars(trigger, doc)
+		else:
+			initial_vars = {}
 		ctx_data = {
 			"value": value,
 			"discriminator": discriminator,
 			"doc_dict": doc_dict,
 			"phone": phone,
 			"event_version": resolved_event_version,
+			"vars": initial_vars,
 		}
 		if retry_of:
 			ctx_data["retry_of"] = retry_of
@@ -843,6 +858,8 @@ def _event_run_names() -> list[str]:
 def _load_resume_context(run):
 	automation = frappe.get_doc(DOCTYPE, run.automation) if frappe.db.exists(DOCTYPE, run.automation) else None
 	ctx_data = json.loads(run.context or "{}")
+	if not isinstance(ctx_data.get("vars"), dict):
+		ctx_data["vars"] = {}
 	rt, rn = run.reference_doctype, run.reference_name
 	doc = frappe.get_doc(rt, rn) if (rt and rn and frappe.db.exists(rt, rn)) else _load_doc(rt, rn, ctx_data.get("doc_dict"))
 	return automation, doc, ctx_data

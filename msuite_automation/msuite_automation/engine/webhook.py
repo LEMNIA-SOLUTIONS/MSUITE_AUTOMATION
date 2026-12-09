@@ -29,7 +29,7 @@ from msuite_automation.msuite_automation.constants import (
 	step_sent,
 	step_skipped,
 )
-from msuite_automation.msuite_automation.engine import webhook_ledger
+from msuite_automation.msuite_automation.engine import webhook_ledger, webhook_vars
 from msuite_automation.msuite_automation.engine.channels import SendRetry
 from msuite_automation.msuite_automation.engine.graph import g
 from msuite_automation.msuite_automation.engine.webhook_request import WebhookRequestError, build_request
@@ -89,10 +89,13 @@ def send_webhook(ctx, step) -> StepOutcome:
 		reference_name=doc.name, run=ctx.get("run") or "", is_user_retry=bool(ctx.get("is_user_retry")),
 	)
 	if not claim.granted:
+		# Known limitation: a step skipped as duplicate / in flight / delivery unknown makes
+		# no HTTP request, so any response webhook_mappings on this step are not populated.
 		return step_skipped(claim.reason)
 
 	status, body, error = None, b"", None
 	started = time.monotonic()
+	_response_headers = {}
 	try:
 		status, _response_headers, body = request_capped(
 			built.method, built.url, headers=built.headers, app_headers=built.app_headers,
@@ -108,6 +111,14 @@ def send_webhook(ctx, step) -> StepOutcome:
 	webhook_ledger.finish(key, _ledger_state(result, retry_ambiguous), http_status=status, run=ctx.get("run") or "")
 	reason = _reason(status, error)
 	if result == "sent":
+		mapped = webhook_vars.extract_response_vars(
+			g(step, "webhook_mappings") or [], status, _response_headers, body
+		)
+		if mapped:
+			if isinstance(ctx.get("vars"), dict):
+				ctx["vars"].update(mapped)
+			elif hasattr(ctx, "__setitem__"):
+				ctx["vars"] = dict(mapped)
 		return step_sent()
 	if result == "safe_retry" or (result == "ambiguous" and retry_ambiguous):
 		raise SendRetry(WEBHOOK_RETRY_KIND, f"webhook: {reason}")

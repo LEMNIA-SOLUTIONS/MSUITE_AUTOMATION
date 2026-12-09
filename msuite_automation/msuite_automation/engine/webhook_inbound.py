@@ -21,7 +21,7 @@ from msuite_automation.msuite_automation.constants import (
 	WEBHOOK_INBOUND_STORED_HEADERS,
 )
 from msuite_automation.msuite_automation.engine.webhook_request import sign
-from msuite_automation.msuite_automation.engine.webhook_vars import MISSING, read_path
+from msuite_automation.msuite_automation.engine.webhook_vars import MISSING, extract_inbound_vars, read_path
 
 
 class LockTimeoutError(Exception):

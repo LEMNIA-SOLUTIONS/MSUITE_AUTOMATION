@@ -44,7 +44,7 @@ from msuite_automation.msuite_automation.constants import (
 	WEBHOOK_CHANNEL_KEY,
 	WEBHOOK_TRIGGER,
 )
-from msuite_automation.msuite_automation.engine import channels, steps as S
+from msuite_automation.msuite_automation.engine import channels, steps as S, webhook_vars
 from msuite_automation.msuite_automation.engine.executor import _already_ran, _passes, effective_automation, switch_handle, trigger_row
 from msuite_automation.msuite_automation.engine.filters import field_value, rule_ok
 from msuite_automation.msuite_automation.engine.graph import Graph, g
@@ -69,11 +69,16 @@ def _dry_run(automation, doc, trigger_id):
 		"trigger": _trigger_check(trigger, doc, automation),
 		"filters": _filters(automation, trigger, doc),
 		"already_ran": bool(automation.name and ref) and _already_ran(automation.name, automation.send_frequency, doc.get("doctype"), ref),
+		"variables": {},
 		"steps": [], "paths": []}
 	if trigger is None:
 		return out
+	vars_map = webhook_vars.extract_inbound_vars(trigger, doc) if trigger.trigger_type == WEBHOOK_TRIGGER else {}
+	out["variables"] = dict(vars_map)
+	if getattr(doc, "flags", None) is not None:
+		doc.flags.automation_vars = dict(vars_map)
 	graph = Graph(automation.triggers, automation.steps, automation.edges)
-	ctx = frappe._dict(doc=doc)
+	ctx = frappe._dict(doc=doc, vars=vars_map)
 
 	def execute(path, node_id):
 		step = graph.steps[node_id]
@@ -99,7 +104,7 @@ def _dry_run(automation, doc, trigger_id):
 				row["description"] = f"Wait for {check} (timeout {timeout})"
 				row["wait"] = timeout
 				return "event"
-			row.update(_preview(automation, step, doc))
+			row.update(_preview(automation, step, doc, vars_map=vars_map))
 		except Exception as e:
 			row["error"] = str(e)[:PREVIEW_ERROR_MAX]
 			if step.step_type == IF_ELSE:
@@ -274,12 +279,13 @@ def _render_or_error(text: str, ctx: dict) -> str:
 		return f"[Invalid template: {err}]"
 
 
-def _preview_notify(step, doc) -> dict:
+def _preview_notify(step, doc, vars_map: dict | None = None) -> dict:
 	"""Build dry-run preview payload for a Send Notification step without sending or writing.
 
 	Args:
 		step: Automation Step row or dict.
 		doc: Target document or dict.
+		vars_map: Optional run variables dict.
 
 	Returns:
 		dict: ``{"channels": [...], "to": [...], "title": str, "body": str, "route": str}``
@@ -294,7 +300,7 @@ def _preview_notify(step, doc) -> dict:
 	"""
 	from msuite_automation.msuite_automation.engine import notify
 
-	rendered = notify.render_notify(step, doc)
+	rendered = notify.render_notify(step, doc, vars=vars_map)
 	recipients = notify.resolve_notify_recipients(step, doc)
 	if not recipients:
 		return {"skipped": SKIP_REASON_NO_RECIPIENT}
@@ -316,13 +322,14 @@ def _preview_notify(step, doc) -> dict:
 	}
 
 
-def _preview_webhook(automation, step, doc) -> dict:
+def _preview_webhook(automation, step, doc, vars_map: dict | None = None) -> dict:
 	"""Build dry-run preview payload for a Send Webhook step without sending or writing.
 
 	Args:
 		automation: Effective Messaging Automation document or dict.
 		step: Automation Step row or dict.
 		doc: Target document or dict.
+		vars_map: Optional run variables dict.
 
 	Returns:
 		dict: ``{"channels": ["webhook"], "method": str, "url": str, "header_names": list,
@@ -346,7 +353,7 @@ def _preview_webhook(automation, step, doc) -> dict:
 		doc=doc,
 		run="",
 		trigger_id=g(step, "trigger_id") or default_trigger_id or "",
-		vars={},
+		vars=dict(vars_map or {}),
 	)
 	built = build_request(ctx, step, delivery_key=f"dry-run:{g(step, 'step_id') or ''}", is_test=False)
 	try:
@@ -365,7 +372,7 @@ def _preview_webhook(automation, step, doc) -> dict:
 	}
 
 
-def _preview(automation, step, doc) -> dict:
+def _preview(automation, step, doc, vars_map: dict | None = None) -> dict:
 	eff = effective_automation(automation, step, doc.get("doctype"))
 	t = step.step_type
 	if t == SEND_WHATSAPP:
@@ -386,9 +393,9 @@ def _preview(automation, step, doc) -> dict:
 		return {"to": msg["to"], "template": msg["template"], "params": params,
 			"text": _fill(getattr(channels._template(msg["template"]), "template", ""), values)}
 	if t == SEND_EMAIL:
-		return channels.render_email(eff, step, doc) or {"skipped": "no recipient"}
+		return channels.render_email(eff, step, doc, vars=vars_map) or {"skipped": "no recipient"}
 	if t == SEND_SMS:
-		return channels.render_sms(eff, step, doc) or {"skipped": "no recipient"}
+		return channels.render_sms(eff, step, doc, vars=vars_map) or {"skipped": "no recipient"}
 	if t == UPDATE_FIELD:
 		field = step.update_field
 		current = doc.get(field)
@@ -401,7 +408,7 @@ def _preview(automation, step, doc) -> dict:
 	if t == SEND_IG_PUBLIC_REPLY:
 		raw_text = step.get("ig_reply_text") or ""
 		# Same context as steps.send_ig_public_reply.
-		reply_ctx = {"username": doc.get("username") or "", "doc": doc.as_dict()}
+		reply_ctx = {"username": doc.get("username") or "", "doc": doc.as_dict(), "vars": dict(vars_map or {})}
 		rendered = _render_or_error(raw_text, reply_ctx)
 		return {
 			"reply_text": rendered,
@@ -426,7 +433,7 @@ def _preview(automation, step, doc) -> dict:
 			"image_source": step.get("ig_image_source") or "",
 		}
 	if t == SEND_NOTIFICATION:
-		return _preview_notify(step, doc)
+		return _preview_notify(step, doc, vars_map=vars_map)
 	if t == SEND_WEBHOOK:
-		return _preview_webhook(eff, step, doc)
+		return _preview_webhook(eff, step, doc, vars_map=vars_map)
 	return {"skipped": f"unknown step type {t}"}
