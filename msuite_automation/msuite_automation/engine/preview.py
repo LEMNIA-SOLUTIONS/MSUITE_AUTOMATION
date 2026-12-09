@@ -42,6 +42,7 @@ from msuite_automation.msuite_automation.constants import (
 	WAIT,
 	WAIT_EVENT,
 	WEBHOOK_CHANNEL_KEY,
+	WEBHOOK_TRIGGER,
 )
 from msuite_automation.msuite_automation.engine import channels, steps as S
 from msuite_automation.msuite_automation.engine.executor import _already_ran, _passes, effective_automation, switch_handle, trigger_row
@@ -182,6 +183,9 @@ def _trigger_check(trigger, doc, automation) -> dict:
 		if passes:
 			return {"matches": True, "reason": f"{freq} schedule: record passes the trigger filters"}
 		return {"matches": False, "reason": f"{freq} schedule: record does not pass the trigger filters"}
+
+	if tt == WEBHOOK_TRIGGER:
+		return {"matches": True, "reason": "Inbound webhook delivery"}
 
 	return {"matches": None, "reason": "not evaluated"}
 

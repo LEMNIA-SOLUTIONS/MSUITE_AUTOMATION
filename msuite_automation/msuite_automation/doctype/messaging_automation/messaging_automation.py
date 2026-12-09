@@ -7,11 +7,13 @@ keeps the trigger cache fresh.
 
 import json
 import re
+import secrets
 from urllib.parse import urlparse
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils.password import get_decrypted_password
 
 from msuite_core.constants import (
 	WEBHOOK_ALLOWED_METHODS,
@@ -48,10 +50,17 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_WHATSAPP,
 	SWITCH,
 	UPDATE_FIELD,
+	WEBHOOK_AUTH_MODES,
+	WEBHOOK_AUTH_SIGNATURE,
+	WEBHOOK_EVENT_DOCTYPE,
 	WEBHOOK_HEADER_NAME_RE,
+	WEBHOOK_HOOK_ID_BYTES,
 	WEBHOOK_MAX_HEADERS,
+	WEBHOOK_SECRET_BYTES,
+	WEBHOOK_SECRET_MASK,
 	WEBHOOK_TIMEOUT_MAX_SECONDS,
 	WEBHOOK_TIMEOUT_MIN_SECONDS,
+	WEBHOOK_TRIGGER,
 )
 from msuite_automation.msuite_automation.engine.filters import get_virtual_field_resolver
 from msuite_automation.msuite_automation.engine.notify import parse_notify_users
@@ -105,9 +114,14 @@ class MessagingAutomation(Document):
 				row.set(key, frappe.generate_hash(length=8))
 
 	def _validate_triggers(self):
+		"""Validate trigger fields and provision Webhook trigger hook IDs and secrets."""
+		self.flags.new_webhook_secrets = {}
 		for t in self.triggers:
 			label = t.label or t.trigger_id
 			kind = t.trigger_type
+			if kind == WEBHOOK_TRIGGER:
+				self._prepare_webhook_trigger(t, label)
+				continue
 			if kind in (DOCUMENT_EVENT, FIELD_CHANGE, DATE_BASED) and not t.reference_doctype:
 				frappe.throw(_("Trigger {0}: DocType is required").format(label))
 			if kind == DOCUMENT_EVENT and not t.doc_event:
@@ -125,6 +139,52 @@ class MessagingAutomation(Document):
 					frappe.throw(_("Trigger {0}: offset days must be a whole number from {1} to {2}").format(label, OFFSET_DAYS_MIN, OFFSET_DAYS_MAX))
 			if kind == SCHEDULE and not t.schedule_frequency:
 				frappe.throw(_("Trigger {0}: Frequency is required").format(label))
+
+	def _prepare_webhook_trigger(self, t, label: str) -> None:
+		"""Force event DocType, check owner read permission, and generate hook ID / secret."""
+		t.reference_doctype = WEBHOOK_EVENT_DOCTYPE
+		if not t.webhook_auth:
+			t.webhook_auth = WEBHOOK_AUTH_SIGNATURE
+		if t.webhook_auth not in WEBHOOK_AUTH_MODES:
+			frappe.throw(_("Trigger {0}: Webhook Auth must be one of {1}").format(label, ", ".join(WEBHOOK_AUTH_MODES)))
+
+		owner = self.owner or frappe.session.user
+		if not frappe.has_permission(WEBHOOK_EVENT_DOCTYPE, "read", user=owner):
+			frappe.throw(
+				_("Automation owner {0} does not have read permission for {1}").format(owner, WEBHOOK_EVENT_DOCTYPE),
+				frappe.ValidationError,
+			)
+
+		if self.flags.get("skip_webhook_provision"):
+			return
+
+		if not str(t.get("webhook_hook_id") or "").strip():
+			t.webhook_hook_id = self._generate_unique_hook_id(t.name)
+
+		raw_secret = t.get("webhook_secret")
+		is_masked = bool(raw_secret) and (str(raw_secret) == WEBHOOK_SECRET_MASK or set(str(raw_secret)) == {"*"})
+		stored_secret = (
+			get_decrypted_password("Automation Trigger", t.name, "webhook_secret", raise_exception=False)
+			if t.name
+			else None
+		)
+		if is_masked and stored_secret:
+			t.webhook_secret = stored_secret
+		elif not raw_secret or is_masked:
+			new_secret = secrets.token_urlsafe(WEBHOOK_SECRET_BYTES)
+			t.webhook_secret = new_secret
+			self.flags.new_webhook_secrets[t.trigger_id] = new_secret
+
+	@staticmethod
+	def _generate_unique_hook_id(exclude_row_name: str | None = None) -> str:
+		"""Generate a URL-safe random hook ID unique across Automation Trigger rows."""
+		while True:
+			candidate = secrets.token_urlsafe(WEBHOOK_HOOK_ID_BYTES)
+			filters = {"webhook_hook_id": candidate}
+			if exclude_row_name:
+				filters["name"] = ("!=", exclude_row_name)
+			if not frappe.db.exists("Automation Trigger", filters):
+				return candidate
 
 	def _validate_access_permissions(self):
 		"""Ensure the active user can read every referenced DocType/record and configured or default SMS Account."""
@@ -363,6 +423,8 @@ class MessagingAutomation(Document):
 		check = self._check
 		trigger_by_id = {t.trigger_id: t for t in self.triggers if t.trigger_id}
 		for t in self.triggers:
+			if t.trigger_type == WEBHOOK_TRIGGER:
+				continue
 			check(t.field, t.reference_doctype, _("Trigger {0}").format(t.label or t.trigger_id))
 			check(t.date_field, t.reference_doctype, _("Trigger {0}").format(t.label or t.trigger_id))
 		for f in self.filters:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import time
 from uuid import uuid4
 
 import frappe
 from frappe import _
 from frappe.rate_limiter import rate_limit
+from frappe.utils import now_datetime
 
 from msuite_core.constants import (
 	API_LIST_RATE_LIMIT_PER_MINUTE_CONF,
@@ -35,9 +37,11 @@ from msuite_automation.msuite_automation.constants import (
 	NOTIFY_CHANNEL_LABEL, RESULT_SKIPPED_PREFIX, RUN_DOCTYPE, RUN_ERROR_MAX,
 	RUN_LIST_DEFAULT_LIMIT, RUN_LIST_MAX_LIMIT, RUN_STATUS_FAILED, RUN_STATUS_SKIPPED, SCHEDULE,
 	SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP, SKIP_MAPPING_CHECK_FLAG,
-	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_BODY_MODE_CUSTOM, WEBHOOK_BODY_MODE_SNAPSHOT,
-	WEBHOOK_BODY_MODES, WEBHOOK_DEFAULT_TIMEOUT_SECONDS, WEBHOOK_LOG_RESPONSE_CHARS,
-	WEBHOOK_MAX_HEADERS, WEBHOOK_MAX_RESPONSE_BYTES, WEBHOOK_SECRET_MASK,
+	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_AUTH_BEARER, WEBHOOK_AUTH_SIGNATURE,
+	WEBHOOK_BODY_MODE_CUSTOM, WEBHOOK_BODY_MODE_SNAPSHOT,
+	WEBHOOK_BODY_MODES, WEBHOOK_DEFAULT_TIMEOUT_SECONDS, WEBHOOK_EVENT_DOCTYPE,
+	WEBHOOK_EVENT_STATUS_RECEIVED, WEBHOOK_INBOUND_RECENT_EVENTS, WEBHOOK_LOG_RESPONSE_CHARS,
+	WEBHOOK_MAX_HEADERS, WEBHOOK_MAX_RESPONSE_BYTES, WEBHOOK_SECRET_BYTES, WEBHOOK_SECRET_MASK,
 	WEBHOOK_TEST_RATE_PER_MINUTE, WEBHOOK_TEST_RATE_WINDOW_SECONDS,
 	WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TRIGGER,
 	outcome_of, step_skipped,
@@ -375,7 +379,11 @@ def save_automation(doc) -> dict:
 		for r in target.triggers:
 			r.flags.ignore_permlevel_for_fields = ["condition"]
 	target.save() if not target.is_new() else target.insert()
-	return {"name": target.name}
+	result = {"name": target.name}
+	new_secrets = target.flags.get("new_webhook_secrets")
+	if new_secrets:
+		result["webhook_secrets"] = dict(new_secrets)
+	return result
 
 
 @frappe.whitelist(methods=["POST"])
@@ -397,6 +405,7 @@ def duplicate_automation(name: str) -> dict:
 	copy.title = f"{src.title} (copy)"
 	copy.disabled = 1
 	copy.flags[SKIP_MAPPING_CHECK_FLAG] = True
+	copy.flags.skip_webhook_provision = True
 	copy.flags.ignore_permlevel_for_fields = ["condition"]
 	for t in copy.triggers:
 		t.flags.ignore_permlevel_for_fields = ["condition"]
@@ -838,6 +847,135 @@ def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_o
 		"verdict": verdict,
 		"error": None if verdict == "sent" else webhook._reason(status, error),
 	}
+
+
+def _get_webhook_trigger_for_write(name: str, trigger_id: str):
+	"""Load a Messaging Automation after write permission checks and return (doc, trigger_row)."""
+	check_write(DOCTYPE)
+	check_write(DOCTYPE, name)
+	doc = frappe.get_doc(DOCTYPE, name)
+	trig = next(
+		(t for t in (doc.triggers or []) if t.trigger_id == trigger_id and t.trigger_type == WEBHOOK_TRIGGER),
+		None,
+	)
+	if trig is None:
+		frappe.throw(_("Webhook trigger {0} not found").format(trigger_id), frappe.DoesNotExistError)
+	return doc, trig
+
+
+@frappe.whitelist(methods=["POST"])
+def rotate_webhook_secret(name: str, trigger_id: str) -> dict:
+	"""Generate and save a new secret for an inbound Webhook trigger, returning it once.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+
+	Returns:
+		dict: ``{"secret": <new plain secret>}``.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+
+	Side Effects:
+		Updates ``webhook_secret`` in ``__Auth``; the previous secret stops working immediately.
+	"""
+	doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	new_secret = secrets.token_urlsafe(WEBHOOK_SECRET_BYTES)
+	trig.webhook_secret = new_secret
+	doc.save()
+	return {"secret": new_secret}
+
+
+@frappe.whitelist()
+def get_inbound_webhook_info(name: str, trigger_id: str) -> dict:
+	"""Return the inbound URL, auth mode, recent events, and a secret-free curl example.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+
+	Returns:
+		dict: ``{"url", "auth", "recent_events", "curl"}`` with ``<SECRET>`` placeholder.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+
+	Side Effects:
+		Reads recent ``Automation Webhook Event`` rows from the database.
+	"""
+	_doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	url = frappe.utils.get_url("/api/method/msuite_automation.msuite_automation.api.webhooks.receive") + f"?hook={trig.webhook_hook_id}"
+	auth = trig.webhook_auth or WEBHOOK_AUTH_SIGNATURE
+	recent_events = frappe.get_all(
+		WEBHOOK_EVENT_DOCTYPE,
+		filters={"hook_id": trig.webhook_hook_id},
+		fields=["name", "status", "received_at", "source_ip"],
+		order_by="received_at desc",
+		limit=WEBHOOK_INBOUND_RECENT_EVENTS,
+	)
+	if auth == WEBHOOK_AUTH_BEARER:
+		curl = (
+			f"curl -X POST '{url}' "
+			"-H 'Content-Type: application/json' "
+			"-H 'Authorization: Bearer <SECRET>' "
+			"-d '{}'"
+		)
+	else:
+		curl = (
+			"TS=$(date +%s000)\n"
+			"BODY='{}'\n"
+			"SIG=$(printf '%s.%s' \"$TS\" \"$BODY\" | openssl dgst -sha256 -hmac '<SECRET>' | awk '{print $NF}')\n"
+			f"curl -X POST '{url}' "
+			"-H 'Content-Type: application/json' "
+			"-H \"X-MSuite-Timestamp: $TS\" "
+			"-H \"X-MSuite-Signature: $SIG\" "
+			"-d \"$BODY\""
+		)
+	return {
+		"url": url,
+		"auth": auth,
+		"recent_events": recent_events,
+		"curl": curl,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+def simulate_inbound(name: str, trigger_id: str, payload: str) -> dict:
+	"""Run a dry-run preview of an inbound Webhook trigger against a pasted JSON payload.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+		payload: JSON string representing the simulated inbound event payload.
+
+	Returns:
+		dict: Dry-run result from ``preview.dry_run``.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+		frappe.ValidationError: If ``payload`` is not valid JSON.
+
+	Side Effects:
+		None. Creates no event record and no run record.
+	"""
+	doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	try:
+		parsed = json.loads(payload) if isinstance(payload, str) else payload
+	except ValueError as err:
+		frappe.throw(_("Invalid JSON payload: {0}").format(err), frappe.ValidationError)
+
+	event_doc = frappe.new_doc(WEBHOOK_EVENT_DOCTYPE)
+	event_doc.hook_id = trig.webhook_hook_id
+	event_doc.automation = doc.name
+	event_doc.trigger_id = trig.trigger_id
+	event_doc.payload = json.dumps(parsed, default=str, ensure_ascii=False, separators=(",", ":"))
+	event_doc.status = WEBHOOK_EVENT_STATUS_RECEIVED
+	event_doc.received_at = now_datetime()
+	return preview.dry_run(doc, event_doc, trig.trigger_id)
 
 
 def _failure_text(entry) -> str:
