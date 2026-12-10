@@ -272,9 +272,25 @@ def _extract_stored_webhook_secrets(doc) -> tuple[dict[str, str], dict[tuple[str
 	return step_secrets, header_secrets, trigger_secrets
 
 
-def _clean_nested_rows(rows: list | None) -> list[dict]:
-	"""Strip Frappe child metadata fields from nested table dicts."""
-	return [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in (rows or []) if isinstance(row, dict)]
+def _clean_nested_rows(rows: list | None, field: str = "table") -> list[dict]:
+	"""Strip Frappe child metadata fields from nested table dicts.
+
+	Args:
+		rows: Incoming nested table value, a list of row dicts, or empty.
+		field: Field name used in the error message.
+
+	Returns:
+		list[dict]: Rows without ``CHILD_SKIP_FIELDS``.
+
+	Raises:
+		frappe.ValidationError: If ``rows`` is set but is not a list of objects. A JSON string would
+			otherwise lose every row without any error.
+	"""
+	if rows in (None, "", []):
+		return []
+	if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+		frappe.throw(_("{0} must be a list of rows").format(field), frappe.ValidationError)
+	return [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in rows]
 
 
 def _serialize_nested_rows(rows: list | None) -> list[dict]:
@@ -292,6 +308,39 @@ def _copy_nested_mappings(rows: list | None) -> list[dict]:
 		}
 		for row in (rows or [])
 	]
+
+
+def _keep_webhook_identity(data: dict, existing_triggers, trigger_secrets: dict[str, str]) -> None:
+	"""Keep the saved hook ID and secret of a Webhook trigger when the client sends them blank.
+
+	A client that has not reloaded after its first save does not know the server-assigned values and
+	sends blank ones. Without this, the second save would silently replace the URL and the secret the
+	user already copied. Rotation happens only through ``rotate_webhook_secret``.
+
+	Args:
+		data: Incoming automation payload dictionary.
+		existing_triggers: Trigger rows of the saved automation (empty for a new automation).
+		trigger_secrets: Stored trigger secrets keyed by ``trigger_id``.
+
+	Returns:
+		None.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place: sets a blank ``webhook_hook_id`` to the saved one and a blank
+		``webhook_secret`` to the secret mask, which ``_restore_masked_webhook_secrets`` then resolves.
+	"""
+	saved_hooks = {t.trigger_id: t.webhook_hook_id for t in existing_triggers or [] if t.trigger_id and t.webhook_hook_id}
+	for trig in data.get("triggers") or []:
+		if trig.get("trigger_type") != WEBHOOK_TRIGGER:
+			continue
+		tid = trig.get("trigger_id")
+		if tid in saved_hooks and not str(trig.get("webhook_hook_id") or "").strip():
+			trig["webhook_hook_id"] = saved_hooks[tid]
+		if tid in trigger_secrets and not trig.get("webhook_secret"):
+			trig["webhook_secret"] = WEBHOOK_SECRET_MASK
 
 
 def _restore_masked_webhook_secrets(
@@ -323,7 +372,7 @@ def _restore_masked_webhook_secrets(
 		if _is_secret_mask(st.get("webhook_signing_secret")):
 			st["webhook_signing_secret"] = step_secrets.get(sid, "") if sid else ""
 		clean_headers = []
-		for clean_hdr in _clean_nested_rows(st.get("webhook_headers")):
+		for clean_hdr in _clean_nested_rows(st.get("webhook_headers"), "webhook_headers"):
 			hname = str(clean_hdr.get("header_name") or "").strip().lower()
 			if _is_secret_mask(clean_hdr.get("header_value")):
 				clean_hdr["header_value"] = header_secrets.get((sid, hname), "") if (sid and hname) else ""
@@ -331,14 +380,14 @@ def _restore_masked_webhook_secrets(
 		if "webhook_headers" in st:
 			st["webhook_headers"] = clean_headers
 		if "webhook_mappings" in st:
-			st["webhook_mappings"] = _clean_nested_rows(st.get("webhook_mappings"))
+			st["webhook_mappings"] = _clean_nested_rows(st.get("webhook_mappings"), "webhook_mappings")
 
 	for trig in data.get("triggers") or []:
 		tid = trig.get("trigger_id")
 		if _is_secret_mask(trig.get("webhook_secret")):
 			trig["webhook_secret"] = trigger_secrets.get(tid, "") if tid else ""
 		if "webhook_mappings" in trig:
-			trig["webhook_mappings"] = _clean_nested_rows(trig.get("webhook_mappings"))
+			trig["webhook_mappings"] = _clean_nested_rows(trig.get("webhook_mappings"), "webhook_mappings")
 
 
 @frappe.whitelist()
@@ -393,6 +442,7 @@ def save_automation(doc) -> dict:
 		target = frappe.get_doc(DOCTYPE, name)
 		target.check_permission("write")
 		step_secrets, header_secrets, trigger_secrets = _extract_stored_webhook_secrets(target)
+		_keep_webhook_identity(data, target.triggers, trigger_secrets)
 	else:
 		target = frappe.new_doc(DOCTYPE)
 		step_secrets, header_secrets, trigger_secrets = {}, {}, {}

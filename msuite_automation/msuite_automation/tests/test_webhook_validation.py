@@ -321,6 +321,42 @@ class TestWebhookValidation(unittest.TestCase):
 			TRIGGER_SECRET,
 		)
 
+	def test_second_save_from_stale_client_keeps_hook_id_and_secret(self):
+		"""A save whose trigger row has a blank hook id and secret (stale client) must not rotate either."""
+		payload = _base_automation_dict(
+			title="stale-second-save",
+			trigger_overrides={"trigger_type": C.WEBHOOK_TRIGGER, "reference_doctype": "", "doc_event": ""},
+		)
+		first = api.save_automation(payload)
+		self.created_autos.append(first["name"])
+		self.assertEqual(len(first["webhook_secrets"]), 1)
+		stored = frappe.get_doc(C.DOCTYPE, first["name"]).triggers[0]
+		hook_id = stored.webhook_hook_id
+		secret = get_decrypted_password("Automation Trigger", stored.name, "webhook_secret")
+		self.assertTrue(hook_id and secret)
+
+		# The client never saw the server values, so it sends the same blank trigger fields again.
+		stale = dict(payload, name=first["name"])
+		second = api.save_automation(stale)
+		frappe.db.commit()
+
+		self.assertNotIn("webhook_secrets", second)
+		reloaded = frappe.get_doc(C.DOCTYPE, first["name"]).triggers[0]
+		self.assertEqual(reloaded.webhook_hook_id, hook_id)
+		self.assertEqual(get_decrypted_password("Automation Trigger", reloaded.name, "webhook_secret"), secret)
+
+	def test_save_rejects_nested_tables_sent_as_text_instead_of_losing_rows(self):
+		"""A JSON string in webhook_headers or webhook_mappings is an error, never a silent drop."""
+		for field, step_value in (
+			("webhook_headers", '[{"header_name": "X-A", "header_value": "v"}]'),
+			("webhook_mappings", '[{"json_path": "a", "variable_name": "b"}]'),
+		):
+			with self.subTest(field=field):
+				payload = _base_automation_dict(title=f"text-{field}", step_overrides={field: step_value})
+				with self.assertRaises(frappe.ValidationError) as ctx:
+					api.save_automation(payload)
+				self.assertIn(field, str(ctx.exception))
+
 	def test_duplicate_automation_copies_step_secrets_and_clears_trigger_hook(self):
 		"""duplicate_automation copies step/header secrets on server and clears Webhook trigger hook_id/secret."""
 		doc = self._insert_auto(
