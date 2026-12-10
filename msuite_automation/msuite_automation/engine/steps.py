@@ -62,6 +62,7 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_IG_PUBLIC_REPLY,
 	SEND_NOTIFICATION,
 	SEND_SMS,
+	SEND_WEBHOOK,
 	SEND_WHATSAPP,
 	SKIP_REASON_ALREADY_IN_LIST,
 	StepOutcome,
@@ -75,6 +76,7 @@ from msuite_automation.msuite_automation.constants import (
 from msuite_automation.msuite_automation.engine import channels
 from msuite_automation.msuite_automation.engine.filters import rules_pass
 from msuite_automation.msuite_automation.engine.graph import g
+from msuite_automation.msuite_automation.engine.webhook_vars import is_valid_var_name, parse_var_ref
 from msuite_core.integrations.meta import graph as messenger
 from msuite_core.services.connections.account_health import flag_if_auth_failure
 from msuite_core.services.connections import tokens
@@ -146,14 +148,22 @@ def _send(ctx, step, channel, fn):
 
 
 def update_value(doc, step):
+	"""Compute the coerced value for an Update Field step, resolving exact ``$var.<name>`` references."""
 	doctype = getattr(doc, "doctype", None) or (doc.get("doctype") if hasattr(doc, "get") else None)
 	meta = frappe.get_meta(doctype) if doctype else None
 	df = meta.get_field(step.update_field) if meta else None
 	value = step.update_value
+	var_name = parse_var_ref(value)
+	if var_name is not None and is_valid_var_name(var_name):
+		flags = getattr(doc, "flags", None)
+		avars = getattr(flags, "automation_vars", None) if flags is not None else None
+		value = avars.get(var_name, "") if isinstance(avars, dict) else ""
 	if df and df.fieldtype in ("Int", "Long Int", "Check"):
 		return frappe.utils.cint(value)
 	if df and df.fieldtype in ("Float", "Currency", "Percent"):
 		return frappe.utils.flt(value)
+	if var_name is not None and is_valid_var_name(var_name) and value is not None and not isinstance(value, str):
+		return str(value)
 	return value
 
 
@@ -423,7 +433,7 @@ def send_ig_public_reply(ctx, step) -> str:
 		try:
 			rendered = frappe.render_template(
 				g(step, "ig_reply_text", "") or "",
-				{"username": getattr(doc, "username", None) or "", "doc": doc.as_dict()},
+				{"username": getattr(doc, "username", None) or "", "doc": doc.as_dict(), "vars": dict(ctx.get("vars") or {})},
 			)
 		except Exception as err:
 			raise ValueError(f"Invalid template in ig_reply_text: {err}") from err
@@ -561,9 +571,9 @@ def execute(ctx, step) -> StepOutcome:
 			return step_sent() if res.get("status") == "success" else step_error(res.get("reason"))
 		return _send(ctx, step, "wa", lambda: channels.send_whatsapp(a, step, doc, phone=ctx.get("phone")))
 	if step.step_type == SEND_EMAIL:
-		return _send(ctx, step, "email", lambda: channels.send_email(a, step, doc))
+		return _send(ctx, step, "email", lambda: channels.send_email(a, step, doc, vars=ctx.get("vars")))
 	if step.step_type == SEND_SMS:
-		return _send(ctx, step, "sms", lambda: channels.send_sms(a, step, doc))
+		return _send(ctx, step, "sms", lambda: channels.send_sms(a, step, doc, vars=ctx.get("vars")))
 	if step.step_type == UPDATE_FIELD:
 		value = update_value(doc, step)
 		_save_field(doc, step.update_field, value, getattr(a, "owner", None))
@@ -582,4 +592,8 @@ def execute(ctx, step) -> StepOutcome:
 		from msuite_automation.msuite_automation.engine import notify
 
 		return notify.send_notification(ctx, step)
+	if step.step_type == SEND_WEBHOOK:
+		from msuite_automation.msuite_automation.engine import webhook
+
+		return webhook.send_webhook(ctx, step)
 	return step_skipped(f"unknown step type {step.step_type}")

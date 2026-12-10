@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
+import secrets
+import time
+from uuid import uuid4
 
 import frappe
 from frappe import _
+from frappe.rate_limiter import rate_limit
+from frappe.utils import now_datetime
 
 from msuite_core.constants import (
 	API_LIST_RATE_LIMIT_PER_MINUTE_CONF,
@@ -15,9 +21,11 @@ from msuite_core.constants import (
 	MESSENGER_BUTTON_TITLE_MAX,
 	MESSENGER_TEMPLATE_SUBTITLE_MAX,
 	MESSENGER_TEMPLATE_TITLE_MAX,
+	WEBHOOK_ALLOWED_METHODS,
 )
 from msuite_core.utils.db import count_rows
 from msuite_core.utils.pagination import clamp_page_length, clamp_start
+from msuite_core.utils.safe_fetch import UnsafeUrlError
 from msuite_core.utils.throttle import rate_limited
 from msuite_automation.msuite_automation.constants import (
 	IG_CONSENT_DEFAULT_EXPIRY_DAYS,
@@ -29,11 +37,19 @@ from msuite_automation.msuite_automation.constants import (
 	NOTIFY_CHANNEL_LABEL, RESULT_SKIPPED_PREFIX, RUN_DOCTYPE, RUN_ERROR_MAX,
 	RUN_LIST_DEFAULT_LIMIT, RUN_LIST_MAX_LIMIT, RUN_STATUS_FAILED, RUN_STATUS_SKIPPED, SCHEDULE,
 	SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP, SKIP_MAPPING_CHECK_FLAG,
-	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, outcome_of, step_skipped,
+	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_AUTH_BEARER, WEBHOOK_AUTH_SIGNATURE,
+	WEBHOOK_BODY_MODE_CUSTOM, WEBHOOK_BODY_MODE_SNAPSHOT,
+	WEBHOOK_BODY_MODES, WEBHOOK_DEFAULT_TIMEOUT_SECONDS, WEBHOOK_EVENT_DOCTYPE,
+	WEBHOOK_EVENT_STATUS_RECEIVED, WEBHOOK_INBOUND_RECENT_EVENTS,
+	WEBHOOK_MAX_HEADERS, WEBHOOK_MAX_RESPONSE_BYTES, WEBHOOK_SECRET_BYTES, WEBHOOK_SECRET_MASK,
+	WEBHOOK_TEST_RATE_PER_MINUTE, WEBHOOK_TEST_RATE_WINDOW_SECONDS,
+	WEBHOOK_TIMEOUT_MAX_SECONDS, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TRIGGER,
+	outcome_of, step_skipped,
 )
-from msuite_automation.msuite_automation.engine import preview
+from msuite_automation.msuite_automation.engine import preview, webhook, webhook_vars
 from msuite_automation.msuite_automation.engine.filters import VIRTUAL_FIELD_RESOLVERS
-from msuite_core.services.permissions.checks import check_delete, check_read, check_write
+from msuite_automation.msuite_automation.engine.webhook_request import WebhookRequestError, build_request
+from msuite_core.services.permissions.checks import check_create, check_delete, check_read, check_write
 from msuite_core.utils.config import get_int_conf
 
 CHILD_TABLES = ("triggers", "filters", "steps", "variable_mappings", "edges", "recipients", "notes")
@@ -162,12 +178,230 @@ def get_automations(search: str = "", trigger_type: str = "", enabled: str = "",
 	return {"items": items, "total_count": total_count}
 
 
+def _is_secret_mask(value) -> bool:
+	"""Return True when value is the fixed mask or a non-empty string of asterisks.
+
+	Args:
+		value: Incoming Password field value from the client.
+
+	Returns:
+		bool: True if value represents a masked placeholder rather than a new secret.
+
+	Raises:
+		None.
+
+	Side Effects:
+		None.
+	"""
+	if not value:
+		return False
+	text = str(value)
+	return text == WEBHOOK_SECRET_MASK or set(text) == {"*"}
+
+
+def _mask_webhook_secrets(data: dict) -> dict:
+	"""Replace set webhook Password values with WEBHOOK_SECRET_MASK in a serialized automation.
+
+	Args:
+		data: Serialized Messaging Automation dictionary from ``doc.as_dict()``.
+
+	Returns:
+		dict: The same dictionary with set webhook secrets masked.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place.
+	"""
+	for st in data.get("steps") or []:
+		if st.get("webhook_signing_secret"):
+			st["webhook_signing_secret"] = WEBHOOK_SECRET_MASK
+		for hdr in st.get("webhook_headers") or []:
+			if hdr.get("header_value"):
+				hdr["header_value"] = WEBHOOK_SECRET_MASK
+	for trig in data.get("triggers") or []:
+		if trig.get("webhook_secret"):
+			trig["webhook_secret"] = WEBHOOK_SECRET_MASK
+	return data
+
+
+def _extract_stored_webhook_secrets(doc) -> tuple[dict[str, str], dict[tuple[str, str], str], dict[str, str]]:
+	"""Read existing decrypted webhook secrets from a loaded Messaging Automation document.
+
+	Args:
+		doc: Existing Messaging Automation document loaded from the database.
+
+	Returns:
+		tuple[dict[str, str], dict[tuple[str, str], str], dict[str, str]]:
+			``(step_secrets, header_secrets, trigger_secrets)`` keyed by ``step_id``,
+			``(step_id, header_name.lower())``, and ``trigger_id``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Reads encrypted passwords from ``__Auth``.
+	"""
+	step_secrets: dict[str, str] = {}
+	header_secrets: dict[tuple[str, str], str] = {}
+	for st in doc.steps or []:
+		sid = st.step_id
+		if not sid:
+			continue
+		val = st.get_password("webhook_signing_secret", raise_exception=False)
+		if val:
+			step_secrets[sid] = val
+		for hdr in st.get("webhook_headers") or []:
+			hname = str(hdr.header_name or "").strip().lower()
+			if not hname:
+				continue
+			hval = hdr.get_password("header_value", raise_exception=False)
+			if hval:
+				header_secrets[(sid, hname)] = hval
+
+	trigger_secrets: dict[str, str] = {}
+	for trig in doc.triggers or []:
+		tid = trig.trigger_id
+		if not tid:
+			continue
+		tval = trig.get_password("webhook_secret", raise_exception=False)
+		if tval:
+			trigger_secrets[tid] = tval
+
+	return step_secrets, header_secrets, trigger_secrets
+
+
+def _clean_nested_rows(rows: list | None, field: str = "table") -> list[dict]:
+	"""Strip Frappe child metadata fields from nested table dicts.
+
+	Args:
+		rows: Incoming nested table value, a list of row dicts, or empty.
+		field: Field name used in the error message.
+
+	Returns:
+		list[dict]: Rows without ``CHILD_SKIP_FIELDS``.
+
+	Raises:
+		frappe.ValidationError: If ``rows`` is set but is not a list of objects. A JSON string would
+			otherwise lose every row without any error.
+	"""
+	if rows in (None, "", []):
+		return []
+	if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+		frappe.throw(_("{0} must be a list of rows").format(field), frappe.ValidationError)
+	return [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in rows]
+
+
+def _serialize_nested_rows(rows: list | None) -> list[dict]:
+	"""Convert nested child Document/dict rows to plain dicts for API responses."""
+	return [r.as_dict() if hasattr(r, "as_dict") else dict(r) for r in (rows or [])]
+
+
+def _copy_nested_mappings(rows: list | None) -> list[dict]:
+	"""Copy Automation Webhook Mapping rows without Frappe parent/name metadata."""
+	return [
+		{
+			"json_path": row.get("json_path") or "",
+			"variable_name": row.get("variable_name") or "",
+			"fallback_value": row.get("fallback_value") or "",
+		}
+		for row in (rows or [])
+	]
+
+
+def _keep_webhook_identity(data: dict, existing_triggers, trigger_secrets: dict[str, str]) -> None:
+	"""Keep the saved hook ID and secret of a Webhook trigger when the client sends them blank.
+
+	A client that has not reloaded after its first save does not know the server-assigned values and
+	sends blank ones. Without this, the second save would silently replace the URL and the secret the
+	user already copied. Rotation happens only through ``rotate_webhook_secret``.
+
+	Args:
+		data: Incoming automation payload dictionary.
+		existing_triggers: Trigger rows of the saved automation (empty for a new automation).
+		trigger_secrets: Stored trigger secrets keyed by ``trigger_id``.
+
+	Returns:
+		None.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place: sets a blank ``webhook_hook_id`` to the saved one and a blank
+		``webhook_secret`` to the secret mask, which ``_restore_masked_webhook_secrets`` then resolves.
+	"""
+	saved_hooks = {t.trigger_id: t.webhook_hook_id for t in existing_triggers or [] if t.trigger_id and t.webhook_hook_id}
+	for trig in data.get("triggers") or []:
+		if trig.get("trigger_type") != WEBHOOK_TRIGGER:
+			continue
+		tid = trig.get("trigger_id")
+		if tid in saved_hooks and not str(trig.get("webhook_hook_id") or "").strip():
+			trig["webhook_hook_id"] = saved_hooks[tid]
+		if tid in trigger_secrets and not trig.get("webhook_secret"):
+			trig["webhook_secret"] = WEBHOOK_SECRET_MASK
+
+
+def _restore_masked_webhook_secrets(
+	data: dict,
+	step_secrets: dict[str, str],
+	header_secrets: dict[tuple[str, str], str],
+	trigger_secrets: dict[str, str],
+) -> None:
+	"""Carry stored webhook secrets across child-row recreation when incoming values are masked.
+
+	Args:
+		data: Incoming automation payload dictionary.
+		step_secrets: Stored step signing secrets keyed by ``step_id``.
+		header_secrets: Stored header values keyed by ``(step_id, header_name.lower())``.
+		trigger_secrets: Stored trigger secrets keyed by ``trigger_id``.
+
+	Returns:
+		None.
+
+	Raises:
+		None.
+
+	Side Effects:
+		Mutates ``data`` in place and strips ``CHILD_SKIP_FIELDS`` from nested ``webhook_headers``
+		and ``webhook_mappings`` rows.
+	"""
+	for st in data.get("steps") or []:
+		sid = st.get("step_id")
+		if _is_secret_mask(st.get("webhook_signing_secret")):
+			st["webhook_signing_secret"] = step_secrets.get(sid, "") if sid else ""
+		clean_headers = []
+		for clean_hdr in _clean_nested_rows(st.get("webhook_headers"), "webhook_headers"):
+			hname = str(clean_hdr.get("header_name") or "").strip().lower()
+			if _is_secret_mask(clean_hdr.get("header_value")):
+				clean_hdr["header_value"] = header_secrets.get((sid, hname), "") if (sid and hname) else ""
+			clean_headers.append(clean_hdr)
+		if "webhook_headers" in st:
+			st["webhook_headers"] = clean_headers
+		if "webhook_mappings" in st:
+			st["webhook_mappings"] = _clean_nested_rows(st.get("webhook_mappings"), "webhook_mappings")
+
+	for trig in data.get("triggers") or []:
+		tid = trig.get("trigger_id")
+		if _is_secret_mask(trig.get("webhook_secret")):
+			trig["webhook_secret"] = trigger_secrets.get(tid, "") if tid else ""
+		if "webhook_mappings" in trig:
+			trig["webhook_mappings"] = _clean_nested_rows(trig.get("webhook_mappings"), "webhook_mappings")
+
+
 @frappe.whitelist()
 def get_automation(name: str) -> dict:
 	check_read(DOCTYPE)
 	doc = frappe.get_doc(DOCTYPE, name)
 	doc.apply_fieldlevel_read_permissions()
-	return doc.as_dict()
+	data = doc.as_dict()
+	for st_doc, st_dict in zip(doc.steps or [], data.get("steps") or []):
+		st_dict["webhook_headers"] = _serialize_nested_rows(st_doc.get("webhook_headers"))
+		st_dict["webhook_mappings"] = _serialize_nested_rows(st_doc.get("webhook_mappings"))
+	for trig_doc, trig_dict in zip(doc.triggers or [], data.get("triggers") or []):
+		trig_dict["webhook_mappings"] = _serialize_nested_rows(trig_doc.get("webhook_mappings"))
+	return _mask_webhook_secrets(data)
 
 
 def _keep_saved_conditions(data: dict) -> bool:
@@ -207,8 +441,12 @@ def save_automation(doc) -> dict:
 	if name and frappe.db.exists(DOCTYPE, name):
 		target = frappe.get_doc(DOCTYPE, name)
 		target.check_permission("write")
+		step_secrets, header_secrets, trigger_secrets = _extract_stored_webhook_secrets(target)
+		_keep_webhook_identity(data, target.triggers, trigger_secrets)
 	else:
 		target = frappe.new_doc(DOCTYPE)
+		step_secrets, header_secrets, trigger_secrets = {}, {}, {}
+	_restore_masked_webhook_secrets(data, step_secrets, header_secrets, trigger_secrets)
 	target.update({k: v for k, v in data.items() if k not in SKIP_FIELDS})
 	for table in CHILD_TABLES:
 		clean = [{k: v for k, v in row.items() if k not in CHILD_SKIP_FIELDS} for row in data.get(table) or []]
@@ -217,7 +455,11 @@ def save_automation(doc) -> dict:
 		for r in target.triggers:
 			r.flags.ignore_permlevel_for_fields = ["condition"]
 	target.save() if not target.is_new() else target.insert()
-	return {"name": target.name}
+	result = {"name": target.name}
+	new_secrets = target.flags.get("new_webhook_secrets")
+	if new_secrets:
+		result["webhook_secrets"] = dict(new_secrets)
+	return result
 
 
 @frappe.whitelist(methods=["POST"])
@@ -240,10 +482,31 @@ def duplicate_automation(name: str) -> dict:
 	copy.disabled = 1
 	copy.flags[SKIP_MAPPING_CHECK_FLAG] = True
 	copy.flags.ignore_permlevel_for_fields = ["condition"]
-	for t in copy.triggers:
-		t.flags.ignore_permlevel_for_fields = ["condition"]
+	for src_trig, copy_trig in zip(src.triggers or [], copy.triggers or []):
+		copy_trig.flags.ignore_permlevel_for_fields = ["condition"]
+		if copy_trig.trigger_type == WEBHOOK_TRIGGER:
+			copy_trig.webhook_hook_id = ""
+			copy_trig.webhook_secret = ""
+		copy_trig.webhook_mappings = _copy_nested_mappings(src_trig.get("webhook_mappings"))
+	for src_step, copy_step in zip(src.steps or [], copy.steps or []):
+		step_secret = src_step.get_password("webhook_signing_secret", raise_exception=False)
+		if step_secret:
+			copy_step.webhook_signing_secret = step_secret
+		copied_headers = []
+		for src_hdr in src_step.get("webhook_headers") or []:
+			hdr_secret = src_hdr.get_password("header_value", raise_exception=False) if hasattr(src_hdr, "get_password") else src_hdr.get("header_value")
+			copied_headers.append({
+				"header_name": src_hdr.get("header_name"),
+				"header_value": hdr_secret or "",
+			})
+		copy_step.webhook_headers = copied_headers
+		copy_step.webhook_mappings = _copy_nested_mappings(src_step.get("webhook_mappings"))
 	copy.insert()
-	return {"name": copy.name}
+	result = {"name": copy.name}
+	new_secrets = copy.flags.get("new_webhook_secrets")
+	if new_secrets:
+		result["webhook_secrets"] = dict(new_secrets)
+	return result
 
 
 @frappe.whitelist(methods=["POST"])
@@ -361,6 +624,34 @@ def get_ig_step_meta() -> dict:
 
 
 @frappe.whitelist()
+def get_webhook_step_meta() -> dict:
+	"""Return limits, allowed options, and mask placeholder for the Send Webhook step editor.
+
+	Returns:
+		dict: ``methods``, ``body_modes``, ``timeout`` (``default``, ``min``, ``max``),
+			``max_headers``, and ``secret_mask``.
+
+	Raises:
+		frappe.PermissionError: If the caller lacks read permission on Messaging Automation.
+
+	Side Effects:
+		None.
+	"""
+	check_read(DOCTYPE)
+	return {
+		"methods": list(WEBHOOK_ALLOWED_METHODS),
+		"body_modes": list(WEBHOOK_BODY_MODES),
+		"timeout": {
+			"default": WEBHOOK_DEFAULT_TIMEOUT_SECONDS,
+			"min": WEBHOOK_TIMEOUT_MIN_SECONDS,
+			"max": WEBHOOK_TIMEOUT_MAX_SECONDS,
+		},
+		"max_headers": WEBHOOK_MAX_HEADERS,
+		"secret_mask": WEBHOOK_SECRET_MASK,
+	}
+
+
+@frappe.whitelist()
 def get_condition_edit_access(name: str | None = None) -> bool:
 	"""Check whether the current user has permission to edit automation conditions.
 
@@ -418,6 +709,362 @@ def test_automation(doc, docname: str, trigger_id: str = "") -> dict:
 	target = frappe.get_doc(dt, docname)
 	target.check_permission("read")
 	return preview.dry_run(automation, target, trig.trigger_id)
+
+
+DOC_TEMPLATE_RE = re.compile(r"\{\{[^}]*\bdoc\b|\{%[^%]*\bdoc\b")
+
+
+def _resolve_test_step_secrets(step: dict, step_id: str, automation_name: str | None) -> dict:
+	"""Substitute stored webhook secrets when the unsaved step carries mask placeholders.
+
+	Args:
+		step: Plain step dictionary from the editor payload.
+		step_id: Identifier of the step being tested.
+		automation_name: Name of the saved Messaging Automation, or None if unsaved.
+
+	Returns:
+		dict: Copy of ``step`` with any masked signing secret or header values replaced.
+
+	Raises:
+		frappe.ValidationError: If a secret is masked and the automation has not been saved.
+
+	Side Effects:
+		Reads decrypted passwords from ``__Auth`` when masked values are present.
+	"""
+	resolved = dict(step)
+	headers = [dict(h) for h in (resolved.get("webhook_headers") or []) if isinstance(h, dict)]
+	resolved["webhook_headers"] = headers
+	needs_stored = _is_secret_mask(resolved.get("webhook_signing_secret")) or any(
+		_is_secret_mask(h.get("header_value")) for h in headers
+	)
+	if not needs_stored:
+		return resolved
+	if not automation_name or not frappe.db.exists(DOCTYPE, automation_name):
+		frappe.throw(_("Save the automation before testing with a masked secret"))
+	saved_doc = frappe.get_doc(DOCTYPE, automation_name)
+	step_secrets, header_secrets, _trigger_secrets = _extract_stored_webhook_secrets(saved_doc)
+	if _is_secret_mask(resolved.get("webhook_signing_secret")):
+		resolved["webhook_signing_secret"] = step_secrets.get(step_id, "")
+	for hdr in headers:
+		if _is_secret_mask(hdr.get("header_value")):
+			hname = str(hdr.get("header_name") or "").strip().lower()
+			hdr["header_value"] = header_secrets.get((step_id, hname), "")
+	return resolved
+
+
+def _uses_doc_template(step: dict, include_body: bool) -> bool:
+	"""Return True if any rendered webhook field in ``step`` references ``doc``."""
+	candidates = [step.get("webhook_url"), step.get("webhook_query")]
+	candidates.extend(h.get("header_value") for h in (step.get("webhook_headers") or []) if isinstance(h, dict))
+	if include_body:
+		candidates.append(step.get("webhook_body"))
+	return any(DOC_TEMPLATE_RE.search(str(val)) for val in candidates if val)
+
+
+def _load_test_record(triggers: list, step: dict, docname: str | None, has_override: bool):
+	"""Validate trigger DocType, check record read permission, and load the test record if provided.
+
+	Args:
+		triggers: Trigger rows from the automation payload.
+		step: Resolved Send Webhook step dictionary.
+		docname: Optional record name to test against.
+		has_override: True when ``body_override`` was supplied by the caller.
+
+	Returns:
+		Document | None: Loaded record document, or None when testing with ``body_override`` / no body.
+
+	Raises:
+		frappe.ValidationError: If no trigger has a DocType, or a record is required but omitted.
+		frappe.DoesNotExistError: If ``docname`` does not exist.
+		frappe.PermissionError: If the user lacks read permission on ``docname``.
+
+	Side Effects:
+		Reads the target document from the database when ``docname`` is given.
+	"""
+	# A Webhook trigger gets its DocType (the event record) only when the automation is saved.
+	trig = next(
+		(t for t in triggers if isinstance(t, dict) and (t.get("reference_doctype") or t.get("trigger_type") == WEBHOOK_TRIGGER)),
+		None,
+	)
+	doctype = (trig.get("reference_doctype") or WEBHOOK_EVENT_DOCTYPE) if trig else None
+	if not doctype:
+		frappe.throw(_("Choose a DocType first"))
+	if docname:
+		if not frappe.db.exists(doctype, docname):
+			frappe.throw(_("{0} {1} not found").format(_(doctype), docname), frappe.DoesNotExistError)
+		if not frappe.has_permission(doctype, "read", doc=docname):
+			frappe.throw(_("You do not have read permission for {0}").format(doctype), frappe.PermissionError)
+		return trig, frappe.get_doc(doctype, docname)
+
+	body_mode = step.get("webhook_body_mode") or WEBHOOK_BODY_MODE_SNAPSHOT
+	method = str(step.get("webhook_method") or "POST").upper()
+	if not has_override and method != "GET" and body_mode == WEBHOOK_BODY_MODE_SNAPSHOT:
+		frappe.throw(_("Select a record or provide a body override to test this webhook"))
+	include_custom_body = not has_override and body_mode == WEBHOOK_BODY_MODE_CUSTOM
+	if _uses_doc_template(step, include_body=include_custom_body):
+		frappe.throw(_("Select a record to render doc templates in this webhook"))
+	return trig, None
+
+
+@frappe.whitelist(methods=["POST"])
+@rate_limit(limit=WEBHOOK_TEST_RATE_PER_MINUTE, seconds=WEBHOOK_TEST_RATE_WINDOW_SECONDS, user_based=True)
+def send_test_webhook(doc: str, step_id: str, docname: str | None = None, body_override: str | None = None) -> dict:
+	"""Send one test HTTP request for an unsaved Send Webhook step without touching the ledger or runs.
+
+	Args:
+		doc: Unsaved Messaging Automation JSON string or dictionary from the editor.
+		step_id: ``step_id`` of the Send Webhook step to test.
+		docname: Optional record name of the trigger's reference DocType.
+		body_override: Optional JSON string to use as the request body instead of the step body.
+
+	Returns:
+		dict: ``{"request": {"method", "url", "header_names", "query", "body"},
+			"response": {"status", "duration_ms", "body"} | None,
+			"verdict": "sent" | "safe_retry" | "ambiguous" | "failed" | "blocked",
+			"error": str | None}``.
+
+	Raises:
+		frappe.PermissionError: If user lacks write/create permission on Messaging Automation or
+			read permission on ``docname``.
+		frappe.ValidationError: If payload, step, secrets, record, or rendered request is invalid.
+		frappe.RateLimitExceededError: If the per-user test request rate limit is exceeded.
+
+	Side Effects:
+		Makes at most one outbound HTTP request with ``X-MSuite-Test: true``. Never writes to
+		the delivery ledger or creates a Messaging Automation Run.
+	"""
+	check_write(DOCTYPE)
+	try:
+		data = json.loads(doc) if isinstance(doc, str) else dict(doc or {})
+	except ValueError as err:
+		frappe.throw(_("Invalid automation JSON: {0}").format(err))
+
+	name = data.get("name")
+	if name and frappe.db.exists(DOCTYPE, name):
+		check_write(DOCTYPE, name)
+	else:
+		check_create(DOCTYPE)
+
+	raw_step = next(
+		(s for s in (data.get("steps") or []) if isinstance(s, dict) and s.get("step_id") == step_id),
+		None,
+	)
+	if not raw_step:
+		frappe.throw(_("Step {0} not found").format(step_id))
+
+	step = _resolve_test_step_secrets(raw_step, step_id, name)
+	triggers = [t for t in (data.get("triggers") or []) if isinstance(t, dict)]
+	has_override = body_override is not None and str(body_override) != ""
+	trig, record = _load_test_record(triggers, step, docname, has_override)
+
+	ctx = frappe._dict(
+		automation=frappe._dict(
+			name=name or "",
+			owner=frappe.session.user,
+			triggers=[frappe._dict(t) for t in triggers],
+		),
+		doc=record,
+		run="",
+		trigger_id=trig.get("trigger_id") if trig else "",
+		vars={},
+		value="",
+		discriminator="",
+	)
+	try:
+		built = build_request(
+			ctx,
+			step,
+			delivery_key=f"test:{uuid4().hex}",
+			is_test=True,
+			body_override=body_override if has_override else None,
+		)
+	except WebhookRequestError as err:
+		frappe.throw(str(err))
+
+	request_info = {
+		"method": built.method,
+		"url": built.url,
+		"header_names": list(built.header_names),
+		"query": dict(built.params),
+		"body": built.body.decode("utf-8", errors="replace") if built.body is not None else None,
+	}
+	try:
+		webhook.validate_public_url(built.url)
+	except UnsafeUrlError as err:
+		return {
+			"request": request_info,
+			"response": None,
+			"verdict": "blocked",
+			"error": f"URL not allowed: {err}",
+			"variables": {},
+		}
+
+	status, _response_headers, body, error = None, {}, b"", None
+	started = time.monotonic()
+	try:
+		status, _response_headers, body = webhook.request_capped(
+			built.method,
+			built.url,
+			headers=built.headers,
+			app_headers=built.app_headers,
+			params=built.params or None,
+			body=built.body,
+			max_bytes=WEBHOOK_MAX_RESPONSE_BYTES,
+			timeout=webhook.request_timeout(step),
+		)
+	except Exception as err:  # classify_result maps exceptions to test verdicts
+		error = err
+
+	duration_ms = int((time.monotonic() - started) * webhook.MS_PER_SECOND)
+	verdict = webhook.classify_result(status, error)
+	variables = (
+		webhook_vars.extract_response_vars(step.get("webhook_mappings") or [], status, _response_headers, body)
+		if verdict == "sent"
+		else {}
+	)
+	response_info = None
+	if status is not None or body:
+		response_info = {
+			"status": status,
+			"duration_ms": duration_ms,
+			"body": webhook.response_log_text(body),
+		}
+	return {
+		"request": request_info,
+		"response": response_info,
+		"verdict": verdict,
+		"error": None if verdict == "sent" else webhook.failure_reason(status, error),
+		"variables": variables,
+	}
+
+
+def _get_webhook_trigger_for_write(name: str, trigger_id: str):
+	"""Load a Messaging Automation after write permission checks and return (doc, trigger_row)."""
+	check_write(DOCTYPE)
+	check_write(DOCTYPE, name)
+	doc = frappe.get_doc(DOCTYPE, name)
+	trig = next(
+		(t for t in (doc.triggers or []) if t.trigger_id == trigger_id and t.trigger_type == WEBHOOK_TRIGGER),
+		None,
+	)
+	if trig is None:
+		frappe.throw(_("Webhook trigger {0} not found").format(trigger_id), frappe.DoesNotExistError)
+	return doc, trig
+
+
+@frappe.whitelist(methods=["POST"])
+def rotate_webhook_secret(name: str, trigger_id: str) -> dict:
+	"""Generate and save a new secret for an inbound Webhook trigger, returning it once.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+
+	Returns:
+		dict: ``{"secret": <new plain secret>}``.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+
+	Side Effects:
+		Updates ``webhook_secret`` in ``__Auth``; the previous secret stops working immediately.
+	"""
+	doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	new_secret = secrets.token_urlsafe(WEBHOOK_SECRET_BYTES)
+	trig.webhook_secret = new_secret
+	doc.save()
+	return {"secret": new_secret}
+
+
+@frappe.whitelist()
+def get_inbound_webhook_info(name: str, trigger_id: str) -> dict:
+	"""Return the inbound URL, auth mode, recent events, and a secret-free curl example.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+
+	Returns:
+		dict: ``{"url", "auth", "recent_events", "curl"}`` with ``<SECRET>`` placeholder.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+
+	Side Effects:
+		Reads recent ``Automation Webhook Event`` rows from the database.
+	"""
+	_doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	url = frappe.utils.get_url("/api/method/msuite_automation.msuite_automation.api.webhooks.receive") + f"?hook={trig.webhook_hook_id}"
+	auth = trig.webhook_auth or WEBHOOK_AUTH_SIGNATURE
+	recent_events = frappe.get_all(
+		WEBHOOK_EVENT_DOCTYPE,
+		filters={"hook_id": trig.webhook_hook_id},
+		fields=["name", "status", "received_at", "source_ip"],
+		order_by="received_at desc",
+		limit=WEBHOOK_INBOUND_RECENT_EVENTS,
+	)
+	if auth == WEBHOOK_AUTH_BEARER:
+		curl = (
+			f"curl -X POST '{url}' "
+			"-H 'Content-Type: application/json' "
+			"-H 'Authorization: Bearer <SECRET>' "
+			"-d '{}'"
+		)
+	else:
+		curl = (
+			"TS=$(date +%s000)\n"
+			"BODY='{}'\n"
+			"SIG=$(printf '%s.%s' \"$TS\" \"$BODY\" | openssl dgst -sha256 -hmac '<SECRET>' | awk '{print $NF}')\n"
+			f"curl -X POST '{url}' "
+			"-H 'Content-Type: application/json' "
+			"-H \"X-MSuite-Timestamp: $TS\" "
+			"-H \"X-MSuite-Signature: $SIG\" "
+			"-d \"$BODY\""
+		)
+	return {
+		"url": url,
+		"auth": auth,
+		"recent_events": recent_events,
+		"curl": curl,
+	}
+
+
+@frappe.whitelist(methods=["POST"])
+def simulate_inbound(name: str, trigger_id: str, payload: str) -> dict:
+	"""Run a dry-run preview of an inbound Webhook trigger against a pasted JSON payload.
+
+	Args:
+		name: Messaging Automation document name.
+		trigger_id: ``trigger_id`` of the Webhook trigger row.
+		payload: JSON string representing the simulated inbound event payload.
+
+	Returns:
+		dict: Dry-run result from ``preview.dry_run``.
+
+	Raises:
+		frappe.PermissionError: If the user lacks write access on the automation.
+		frappe.DoesNotExistError: If the automation or Webhook trigger does not exist.
+		frappe.ValidationError: If ``payload`` is not valid JSON.
+
+	Side Effects:
+		None. Creates no event record and no run record.
+	"""
+	doc, trig = _get_webhook_trigger_for_write(name, trigger_id)
+	try:
+		parsed = json.loads(payload) if isinstance(payload, str) else payload
+	except ValueError as err:
+		frappe.throw(_("Invalid JSON payload: {0}").format(err), frappe.ValidationError)
+
+	event_doc = frappe.new_doc(WEBHOOK_EVENT_DOCTYPE)
+	event_doc.hook_id = trig.webhook_hook_id
+	event_doc.automation = doc.name
+	event_doc.trigger_id = trig.trigger_id
+	event_doc.payload = json.dumps(parsed, default=str, ensure_ascii=False, separators=(",", ":"))
+	event_doc.status = WEBHOOK_EVENT_STATUS_RECEIVED
+	event_doc.received_at = now_datetime()
+	return preview.dry_run(doc, event_doc, trig.trigger_id)
 
 
 def _failure_text(entry) -> str:
@@ -679,6 +1326,8 @@ def retry_run(run_name: str) -> dict:
 		phone=ctx.get("phone"),
 		retry=True,
 		retry_of=run.name,
+		event_version=ctx.get("event_version"),
+		vars=ctx.get("vars"),
 	)
 	return {"name": new_name}
 

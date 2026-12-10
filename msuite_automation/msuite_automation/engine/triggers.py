@@ -12,13 +12,14 @@ TRIGGER_EVENT_MAP = {**EVENT_MAP, "on_trash": "On Trash"}
 
 from msuite_automation.msuite_automation.constants import (
 	AUTOMATION_WRITE_FLAG, DATE_BASED, DOCTYPE, DOCUMENT_EVENT, FIELD_CHANGE, QUEUE_SHORT, SCHEDULE,
+	WEBHOOK_DELIVERY_DOCTYPE, WEBHOOK_EVENT_DOCTYPE,
 )
 from msuite_automation.msuite_automation.engine.filters import _get, normalize
 
 CACHE_KEY = "messaging_automation_trigger_map"
 WATCH_CACHE_KEY = "messaging_automation_watch_map"
 SKIP_DOCTYPES = {"DocType", "DocField", "DocPerm", "Custom Field", "Property Setter", "Module Def", DOCTYPE,
-	"Automation Run", "Messaging Automation Run", "Error Log", "Scheduled Job Log", "Version", "Comment", "Channel Message"}
+	"Automation Run", "Messaging Automation Run", WEBHOOK_EVENT_DOCTYPE, WEBHOOK_DELIVERY_DOCTYPE, "Error Log", "Scheduled Job Log", "Version", "Comment", "Channel Message"}
 # Channel Message never fires trigger automations (our own sends create them), but a Wait-for-Event may be waiting on a reply.
 WATCH_SKIP_DOCTYPES = SKIP_DOCTYPES - {"Channel Message"}
 FIELD_EVENTS = {"after_insert", "on_update", "on_update_after_submit", "on_cancel"}

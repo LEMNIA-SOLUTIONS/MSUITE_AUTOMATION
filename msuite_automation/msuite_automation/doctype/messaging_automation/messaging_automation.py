@@ -7,11 +7,19 @@ keeps the trigger cache fresh.
 
 import json
 import re
+import secrets
+from urllib.parse import urlparse
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
+from frappe.utils.password import get_decrypted_password
 
+from msuite_core.constants import (
+	WEBHOOK_ALLOWED_METHODS,
+	WEBHOOK_HEADER_DENYLIST,
+	WEBHOOK_HEADER_DENY_PREFIX,
+)
 from msuite_automation.msuite_automation.constants import (
 	ADD_TO_LIST,
 	CONTACT_DOCTYPE,
@@ -38,12 +46,31 @@ from msuite_automation.msuite_automation.constants import (
 	SEND_EMAIL,
 	SEND_NOTIFICATION,
 	SEND_SMS,
+	SEND_WEBHOOK,
 	SEND_WHATSAPP,
 	SWITCH,
 	UPDATE_FIELD,
+	WEBHOOK_AUTH_MODES,
+	WEBHOOK_AUTH_SIGNATURE,
+	WEBHOOK_EVENT_DOCTYPE,
+	WEBHOOK_HEADER_NAME_RE,
+	WEBHOOK_HOOK_ID_BYTES,
+	WEBHOOK_MAX_HEADERS,
+	WEBHOOK_SECRET_BYTES,
+	WEBHOOK_SECRET_MASK,
+	WEBHOOK_TIMEOUT_MAX_SECONDS,
+	WEBHOOK_TIMEOUT_MIN_SECONDS,
+	WEBHOOK_TRIGGER,
 )
 from msuite_automation.msuite_automation.engine.filters import get_virtual_field_resolver
 from msuite_automation.msuite_automation.engine.notify import parse_notify_users
+from msuite_automation.msuite_automation.engine.webhook_vars import (
+	VAR_PREFIX,
+	available_variables,
+	is_valid_json_path,
+	is_valid_var_name,
+	parse_var_ref,
+)
 from msuite_automation.msuite_automation.engine.graph import (
 	Graph,
 	_to_int,
@@ -55,6 +82,33 @@ from msuite_automation.msuite_automation.validators.notification_validator impor
 
 STANDARD_DOC_FIELDS = {"name", "owner", "modified", "creation", "docstatus"}
 PROTECTED_UPDATE_FIELDS = PROTECTED_PROPERTY_FIELDS | STANDARD_DOC_FIELDS
+
+_NESTED_TABLES = (
+	{
+		"parent_attr": "steps",
+		"parenttype": "Automation Step",
+		"parentfield": "webhook_headers",
+		"doctype": "Automation Webhook Header",
+		"fields": ("header_name", "header_value"),
+		"password_fields": ("header_value",),
+	},
+	{
+		"parent_attr": "steps",
+		"parenttype": "Automation Step",
+		"parentfield": "webhook_mappings",
+		"doctype": "Automation Webhook Mapping",
+		"fields": ("json_path", "variable_name", "fallback_value"),
+		"password_fields": (),
+	},
+	{
+		"parent_attr": "triggers",
+		"parenttype": "Automation Trigger",
+		"parentfield": "webhook_mappings",
+		"doctype": "Automation Webhook Mapping",
+		"fields": ("json_path", "variable_name", "fallback_value"),
+		"password_fields": (),
+	},
+)
 
 
 def _json(raw, default):
@@ -94,9 +148,14 @@ class MessagingAutomation(Document):
 				row.set(key, frappe.generate_hash(length=8))
 
 	def _validate_triggers(self):
+		"""Validate trigger fields and provision Webhook trigger hook IDs and secrets."""
+		self.flags.new_webhook_secrets = {}
 		for t in self.triggers:
 			label = t.label or t.trigger_id
 			kind = t.trigger_type
+			if kind == WEBHOOK_TRIGGER:
+				self._prepare_webhook_trigger(t, label)
+				continue
 			if kind in (DOCUMENT_EVENT, FIELD_CHANGE, DATE_BASED) and not t.reference_doctype:
 				frappe.throw(_("Trigger {0}: DocType is required").format(label))
 			if kind == DOCUMENT_EVENT and not t.doc_event:
@@ -114,6 +173,49 @@ class MessagingAutomation(Document):
 					frappe.throw(_("Trigger {0}: offset days must be a whole number from {1} to {2}").format(label, OFFSET_DAYS_MIN, OFFSET_DAYS_MAX))
 			if kind == SCHEDULE and not t.schedule_frequency:
 				frappe.throw(_("Trigger {0}: Frequency is required").format(label))
+
+	def _prepare_webhook_trigger(self, t, label: str) -> None:
+		"""Force event DocType, check owner read permission, and generate hook ID / secret."""
+		t.reference_doctype = WEBHOOK_EVENT_DOCTYPE
+		if not t.webhook_auth:
+			t.webhook_auth = WEBHOOK_AUTH_SIGNATURE
+		if t.webhook_auth not in WEBHOOK_AUTH_MODES:
+			frappe.throw(_("Trigger {0}: Webhook Auth must be one of {1}").format(label, ", ".join(WEBHOOK_AUTH_MODES)))
+
+		owner = self.owner or frappe.session.user
+		if not frappe.has_permission(WEBHOOK_EVENT_DOCTYPE, "read", user=owner):
+			frappe.throw(
+				_("Automation owner {0} does not have read permission for {1}").format(owner, WEBHOOK_EVENT_DOCTYPE),
+				frappe.ValidationError,
+			)
+
+		if not str(t.get("webhook_hook_id") or "").strip():
+			t.webhook_hook_id = self._generate_unique_hook_id(t.name)
+
+		raw_secret = t.get("webhook_secret")
+		is_masked = bool(raw_secret) and (str(raw_secret) == WEBHOOK_SECRET_MASK or set(str(raw_secret)) == {"*"})
+		stored_secret = (
+			get_decrypted_password("Automation Trigger", t.name, "webhook_secret", raise_exception=False)
+			if t.name
+			else None
+		)
+		if is_masked and stored_secret:
+			t.webhook_secret = stored_secret
+		elif not raw_secret or is_masked:
+			new_secret = secrets.token_urlsafe(WEBHOOK_SECRET_BYTES)
+			t.webhook_secret = new_secret
+			self.flags.new_webhook_secrets[t.trigger_id] = new_secret
+
+	@staticmethod
+	def _generate_unique_hook_id(exclude_row_name: str | None = None) -> str:
+		"""Generate a URL-safe random hook ID unique across Automation Trigger rows."""
+		while True:
+			candidate = secrets.token_urlsafe(WEBHOOK_HOOK_ID_BYTES)
+			filters = {"webhook_hook_id": candidate}
+			if exclude_row_name:
+				filters["name"] = ("!=", exclude_row_name)
+			if not frappe.db.exists("Automation Trigger", filters):
+				return candidate
 
 	def _validate_access_permissions(self):
 		"""Ensure the active user can read every referenced DocType/record and configured or default SMS Account."""
@@ -218,6 +320,8 @@ class MessagingAutomation(Document):
 		"""
 		if not fieldname or not doctype:
 			return
+		if isinstance(fieldname, str) and fieldname.startswith(VAR_PREFIX):
+			return
 		fieldname, doctype = cls._resolve_doctype_field(fieldname, doctype)
 		if fieldname not in STANDARD_DOC_FIELDS and not frappe.get_meta(doctype).has_field(fieldname):
 			frappe.throw(_("{0}: field {1} does not exist on {2}").format(what, fieldname, doctype))
@@ -269,10 +373,91 @@ class MessagingAutomation(Document):
 		if st.notify_priority not in NOTIFY_PRIORITIES:
 			frappe.throw(_("{0}: priority must be one of {1}").format(what, ", ".join(NOTIFY_PRIORITIES)))
 
+	def _validate_webhook_step(self, st, graph, check, what):
+		"""Validate Send Webhook step method, URL, query/body JSON, headers, and timeout.
+
+		Args:
+			st: Automation Step child row.
+			graph: Compiled automation Graph (unused, kept for signature parity).
+			check: Field-existence validator callable (unused, kept for signature parity).
+			what: Human-readable step label (``Step <step_id>``).
+
+		Returns:
+			None.
+
+		Raises:
+			frappe.ValidationError: If method, URL, query, body, headers, or timeout is invalid.
+
+		Side Effects:
+			None.
+		"""
+		method = str(st.webhook_method or "").strip().upper()
+		if method not in WEBHOOK_ALLOWED_METHODS:
+			frappe.throw(_("{0}: HTTP method must be one of {1}").format(what, ", ".join(WEBHOOK_ALLOWED_METHODS)))
+
+		url = str(st.webhook_url or "").strip()
+		if not url:
+			frappe.throw(_("{0}: webhook URL cannot be empty").format(what))
+		if "{{" not in url and "{%" not in url:
+			parsed = urlparse(url)
+			if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+				frappe.throw(_("{0}: webhook URL must use https:// with a valid host").format(what))
+
+		query_raw = str(st.webhook_query or "").strip()
+		if query_raw:
+			try:
+				query_obj = json.loads(query_raw)
+			except ValueError:
+				query_obj = None
+			if not isinstance(query_obj, dict):
+				frappe.throw(_("{0}: query params must be a valid JSON object").format(what))
+
+		body_mode = str(st.webhook_body_mode or "Record snapshot").strip()
+		if method == "GET" and body_mode != "None":
+			frappe.throw(_("{0}: GET requests must use body mode None").format(what))
+
+		if body_mode == "Custom JSON":
+			body_raw = str(st.webhook_body or "").strip()
+			if not body_raw:
+				frappe.throw(_("{0}: body is required when body mode is Custom JSON").format(what))
+			try:
+				body_obj = json.loads(body_raw)
+			except ValueError:
+				body_obj = None
+			if not isinstance(body_obj, dict):
+				frappe.throw(_("{0}: body must be a valid JSON object").format(what))
+
+		headers = st.get("webhook_headers") or []
+		if len(headers) > WEBHOOK_MAX_HEADERS:
+			frappe.throw(_("{0}: at most {1} headers are allowed").format(what, WEBHOOK_MAX_HEADERS))
+		seen_headers = set()
+		for hdr in headers:
+			hname = str(hdr.get("header_name") or "").strip()
+			if not hname or not re.fullmatch(WEBHOOK_HEADER_NAME_RE, hname):
+				frappe.throw(_("{0}: invalid header name {1}").format(what, hname or _("(blank)")))
+			lower = hname.lower()
+			if lower in WEBHOOK_HEADER_DENYLIST or lower.startswith(WEBHOOK_HEADER_DENY_PREFIX):
+				frappe.throw(_("{0}: header {1} is not allowed").format(what, hname))
+			if lower in seen_headers:
+				frappe.throw(_("{0}: duplicate header {1}").format(what, hname))
+			seen_headers.add(lower)
+
+		raw_timeout = st.get("webhook_timeout")
+		if raw_timeout is not None and raw_timeout != "":
+			timeout = _to_int(raw_timeout)
+			if timeout is None or (timeout != 0 and (timeout < WEBHOOK_TIMEOUT_MIN_SECONDS or timeout > WEBHOOK_TIMEOUT_MAX_SECONDS)):
+				frappe.throw(
+					_("{0}: timeout must be between {1} and {2} seconds").format(
+						what, WEBHOOK_TIMEOUT_MIN_SECONDS, WEBHOOK_TIMEOUT_MAX_SECONDS
+					)
+				)
+
 	def _validate_fields_exist(self):
 		check = self._check
 		trigger_by_id = {t.trigger_id: t for t in self.triggers if t.trigger_id}
 		for t in self.triggers:
+			if t.trigger_type == WEBHOOK_TRIGGER:
+				continue
 			check(t.field, t.reference_doctype, _("Trigger {0}").format(t.label or t.trigger_id))
 			check(t.date_field, t.reference_doctype, _("Trigger {0}").format(t.label or t.trigger_id))
 		for f in self.filters:
@@ -292,6 +477,8 @@ class MessagingAutomation(Document):
 			what = _("Step {0}").format(st.step_id)
 			if st.step_type == SEND_NOTIFICATION:
 				self._validate_notify_step(st, graph, check, what)
+			if st.step_type == SEND_WEBHOOK:
+				self._validate_webhook_step(st, graph, check, what)
 			if st.step_type == UPDATE_FIELD:
 				if st.update_field in PROTECTED_UPDATE_FIELDS:
 					frappe.throw(_("Step {0}: field {1} cannot be updated").format(st.step_id, st.update_field))
@@ -336,6 +523,62 @@ class MessagingAutomation(Document):
 			else:
 				for dt in graph.reaching_doctypes(m.step_id):
 					check(m.source_field, dt, what)
+		self._validate_webhook_mappings()
+		self._validate_var_references()
+
+	def _validate_webhook_mappings(self):
+		"""Validate webhook_mappings on all triggers and steps for name format, uniqueness, and path syntax."""
+		seen_names: set[str] = set()
+		sources = [
+			*((_("Trigger {0}").format(t.label or t.trigger_id), t.get("webhook_mappings") or []) for t in (self.triggers or [])),
+			*((_("Step {0}").format(s.step_id), s.get("webhook_mappings") or []) for s in (self.steps or [])),
+		]
+		for what, rows in sources:
+			for row in rows:
+				vname = str(row.get("variable_name") or "").strip()
+				if not is_valid_var_name(vname):
+					frappe.throw(
+						_("{0}: variable name {1} must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$").format(
+							what, vname or _("(blank)")
+						)
+					)
+				if vname in seen_names:
+					frappe.throw(_("{0}: duplicate variable name {1}").format(what, vname))
+				seen_names.add(vname)
+				jpath = str(row.get("json_path") or "").strip()
+				if not is_valid_json_path(jpath):
+					frappe.throw(_("{0}: invalid JSON path {1}").format(what, jpath or _("(blank)")))
+
+	def _validate_var_references(self):
+		"""Reject $var.<name> in If/Else rules or Switch fields unless an upstream trigger/step sets it."""
+		for st in self.steps or []:
+			what = _("Step {0}").format(st.step_id)
+			avail = None
+			refs: list[str] = []
+			if st.step_type == IF_ELSE:
+				rules = _json(st.condition_rules, [])
+				for rule in rules if isinstance(rules, list) else []:
+					if isinstance(rule, dict):
+						var_name = parse_var_ref(rule.get("field"))
+						if var_name is not None:
+							refs.append(var_name)
+			elif st.step_type == SWITCH:
+				var_name = parse_var_ref(st.switch_field)
+				if var_name is not None:
+					refs.append(var_name)
+			if not refs:
+				continue
+			if avail is None:
+				avail = set(available_variables(self.triggers, self.steps, self.edges, st.step_id))
+			for var_name in refs:
+				if not is_valid_var_name(var_name):
+					frappe.throw(_("{0}: invalid variable reference $var.{1}").format(what, var_name))
+				if var_name not in avail:
+					frappe.throw(
+						_("{0}: variable $var.{1} is used before any upstream webhook trigger or step sets it").format(
+							what, var_name
+						)
+					)
 
 	def _mapping_issues(self) -> list[str]:
 		graph = Graph(self.triggers, self.steps, self.edges)
@@ -381,10 +624,194 @@ class MessagingAutomation(Document):
 
 		clear_cache()
 
+	def load_children_from_db(self):
+		"""Load child tables and nested webhook headers/mappings for each trigger and step.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Reads nested child records from the database onto each trigger/step's
+			configured nested table attribute.
+		"""
+		super().load_children_from_db()
+		for spec in _NESTED_TABLES:
+			parent_rows = getattr(self, spec["parent_attr"], None) or []
+			parent_names = [r.name for r in parent_rows if r.name]
+			by_parent: dict[str, list] = {name: [] for name in parent_names}
+			if parent_names:
+				rows = frappe.get_all(
+					spec["doctype"],
+					filters={
+						"parent": ("in", parent_names),
+						"parenttype": spec["parenttype"],
+						"parentfield": spec["parentfield"],
+					},
+					fields=["name", "parent"],
+					order_by="idx asc",
+				)
+				for row in rows:
+					by_parent.setdefault(row.parent, []).append(
+						frappe.get_doc(spec["doctype"], row.name)
+					)
+			for parent_row in parent_rows:
+				setattr(parent_row, spec["parentfield"], by_parent.get(parent_row.name, []))
+
+	def before_save(self):
+		"""Capture existing step and trigger row names before Frappe replaces child rows.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Stores existing parent row names on ``self.flags._prev_nested_parents``.
+		"""
+		if self.is_new():
+			self.flags._prev_nested_parents = {}
+			return
+		prev: dict[str, set[str]] = {}
+		for parenttype in {spec["parenttype"] for spec in _NESTED_TABLES}:
+			prev[parenttype] = set(
+				frappe.get_all(
+					parenttype,
+					filters={"parent": self.name, "parenttype": self.doctype},
+					pluck="name",
+				)
+			)
+		self.flags._prev_nested_parents = prev
+
+	def _sync_nested_tables(self):
+		"""Persist nested child tables (webhook headers and mappings) for triggers and steps.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Replaces nested child rows in the database (and ``__Auth`` for password fields)
+			for every parent row in ``_NESTED_TABLES``.
+		"""
+		for spec in _NESTED_TABLES:
+			pw_fields = set(spec["password_fields"])
+			for parent_row in getattr(self, spec["parent_attr"], None) or []:
+				if not parent_row.name:
+					continue
+				incoming = parent_row.get(spec["parentfield"]) or []
+				resolved = []
+				for item in incoming:
+					row_data = {}
+					for fname in spec["fields"]:
+						if fname in pw_fields and hasattr(item, "get_password"):
+							val = item.get_password(fname, raise_exception=False)
+							row_data[fname] = val or ""
+						else:
+							val = item.get(fname)
+							row_data[fname] = "" if val is None else val
+					resolved.append(row_data)
+				old_names = frappe.get_all(
+					spec["doctype"],
+					filters={
+						"parent": parent_row.name,
+						"parenttype": spec["parenttype"],
+						"parentfield": spec["parentfield"],
+					},
+					pluck="name",
+				)
+				for old_name in old_names:
+					frappe.delete_doc(spec["doctype"], old_name, ignore_permissions=True, force=True)
+				if old_names and pw_fields:
+					frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", old_names)})
+				saved_rows = []
+				for idx, row_data in enumerate(resolved, start=1):
+					cdoc = frappe.get_doc(
+						{
+							"doctype": spec["doctype"],
+							"parent": parent_row.name,
+							"parenttype": spec["parenttype"],
+							"parentfield": spec["parentfield"],
+							"idx": idx,
+							**row_data,
+						}
+					)
+					cdoc.insert(ignore_permissions=True)
+					saved_rows.append(cdoc)
+				setattr(parent_row, spec["parentfield"], saved_rows)
+
+			# Remove nested rows belonging to step/trigger rows replaced or deleted during this save.
+			prev_names = (self.flags.get("_prev_nested_parents") or {}).get(spec["parenttype"], set())
+			current_names = {r.name for r in (getattr(self, spec["parent_attr"], None) or []) if r.name}
+			removed_names = list(prev_names - current_names)
+			if removed_names:
+				stale_rows = frappe.get_all(
+					spec["doctype"],
+					filters={
+						"parent": ("in", removed_names),
+						"parenttype": spec["parenttype"],
+						"parentfield": spec["parentfield"],
+					},
+					pluck="name",
+				)
+				for stale_name in stale_rows:
+					frappe.delete_doc(spec["doctype"], stale_name, ignore_permissions=True, force=True)
+				if stale_rows and pw_fields:
+					frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", stale_rows)})
+
+	def _delete_nested_tables(self):
+		"""Delete nested child rows (webhook headers and mappings) when the automation is trashed.
+
+		Args:
+			None.
+
+		Returns:
+			None.
+
+		Raises:
+			None.
+
+		Side Effects:
+			Deletes nested child records and any associated ``__Auth`` entries.
+		"""
+		for spec in _NESTED_TABLES:
+			parent_names = [r.name for r in (getattr(self, spec["parent_attr"], None) or []) if r.name]
+			if not parent_names:
+				continue
+			old_names = frappe.get_all(
+				spec["doctype"],
+				filters={
+					"parent": ("in", parent_names),
+					"parenttype": spec["parenttype"],
+					"parentfield": spec["parentfield"],
+				},
+				pluck="name",
+			)
+			for old_name in old_names:
+				frappe.delete_doc(spec["doctype"], old_name, ignore_permissions=True, force=True)
+			if old_names and spec["password_fields"]:
+				frappe.db.delete("__Auth", {"doctype": spec["doctype"], "name": ("in", old_names)})
+
 	def on_update(self):
+		self._sync_nested_tables()
 		self._clear()
 
 	def on_trash(self):
+		self._delete_nested_tables()
 		self._clear()
 
 	def after_rename(self, old_name, new_name, merge=False):

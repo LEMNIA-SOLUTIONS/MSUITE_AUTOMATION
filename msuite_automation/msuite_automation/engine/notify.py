@@ -294,8 +294,17 @@ def _readable_doc_snapshot(doc, owner: str | None = None) -> dict:
 	return raw
 
 
-def render_notify(step, doc, owner: str | None = None) -> dict:
-	"""Render notification title, body, and sanitized route against ``{"doc": doc}``.
+def _doc_automation_vars(doc, vars: dict | None = None) -> dict:
+	"""Return a plain dict of run variables from ``vars`` or ``doc.flags.automation_vars``."""
+	if vars is not None:
+		return dict(vars)
+	flags = getattr(doc, "flags", None)
+	avars = getattr(flags, "automation_vars", None) if flags is not None else None
+	return dict(avars) if isinstance(avars, dict) else {}
+
+
+def render_notify(step, doc, owner: str | None = None, vars: dict | None = None) -> dict:
+	"""Render notification title, body, and sanitized route against ``{"doc": doc, "vars": vars}``.
 
 	Truncates the rendered title to NOTIFY_TITLE_MAX characters and sanitizes the
 	rendered route via ``sanitize_route`` (falling back to NOTIFY_DEFAULT_ROUTE).
@@ -305,6 +314,7 @@ def render_notify(step, doc, owner: str | None = None) -> dict:
 		step: Automation Step document or dict.
 		doc: Trigger document or dict.
 		owner: Optional automation owner user email for permlevel field filtering.
+		vars: Optional run variables dict (defaults to ``doc.flags.automation_vars``).
 
 	Returns:
 		dict: ``{"title": str, "body": str, "route": str}``.
@@ -316,7 +326,10 @@ def render_notify(step, doc, owner: str | None = None) -> dict:
 		Logs a warning when restricted permlevel fields are omitted.
 	"""
 	# A plain snapshot, not the live Document: templates cannot call methods that re-read the database.
-	context = {"doc": _readable_doc_snapshot(doc, owner=owner)}  # frappe._dict answers None for unknown attrs
+	context = {
+		"doc": _readable_doc_snapshot(doc, owner=owner),
+		"vars": _doc_automation_vars(doc, vars),
+	}  # frappe._dict answers None for unknown attrs
 	title = _render_template_field(g(step, "notify_title"), context, "title")[:NOTIFY_TITLE_MAX]
 	body = _render_template_field(g(step, "notify_body"), context, "body")
 	route = sanitize_route(
@@ -425,7 +438,7 @@ def send_notification(ctx, step) -> StepOutcome:
 	doc = ctx.doc
 	owner = getattr(getattr(ctx, "automation", None), "owner", None)
 	try:
-		rendered = render_notify(step, doc, owner=owner)
+		rendered = render_notify(step, doc, owner=owner, vars=ctx.get("vars"))
 	except frappe.ValidationError as err:
 		return step_error(str(err))
 
