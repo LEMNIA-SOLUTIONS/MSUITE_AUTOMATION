@@ -190,6 +190,27 @@ class TestWebhookTestRequest(unittest.TestCase):
 		self.assertEqual(frappe.db.count(C.WEBHOOK_DELIVERY_DOCTYPE), ledger_before)
 		self.assertEqual(frappe.db.count(C.RUN_DOCTYPE), runs_before)
 
+	def test_webhook_trigger_without_doctype_can_test_with_body_override(self):
+		"""An unsaved Webhook trigger has no DocType yet. The test request must still work with a body override."""
+		payload = _automation_payload()
+		payload["triggers"] = [{"trigger_id": "t1", "trigger_type": C.WEBHOOK_TRIGGER, "reference_doctype": ""}]
+
+		res = api.send_test_webhook(json.dumps(payload), "s1", body_override='{"order": 1}')
+
+		self.assertEqual(self.send.call_count, 1)
+		self.assertEqual(res["verdict"], "sent")
+
+	def test_webhook_trigger_snapshot_without_record_asks_for_record_or_override(self):
+		"""Snapshot body with no record and no override gets the normal hint, not 'Choose a DocType first'."""
+		payload = _automation_payload()
+		payload["triggers"] = [{"trigger_id": "t1", "trigger_type": C.WEBHOOK_TRIGGER, "reference_doctype": ""}]
+
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			api.send_test_webhook(json.dumps(payload), "s1")
+
+		self.assertIn("body override", str(ctx.exception))
+		self.assertEqual(self.send.call_count, 0)
+
 	def test_masked_secrets_resolved_from_saved_automation(self):
 		"""Masked signing secret and header value are replaced with stored secrets before signing/sending."""
 		saved = api.save_automation(

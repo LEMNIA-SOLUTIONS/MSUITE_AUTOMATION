@@ -781,8 +781,12 @@ def _load_test_record(triggers: list, step: dict, docname: str | None, has_overr
 	Side Effects:
 		Reads the target document from the database when ``docname`` is given.
 	"""
-	trig = next((t for t in triggers if isinstance(t, dict) and t.get("reference_doctype")), None)
-	doctype = trig.get("reference_doctype") if trig else None
+	# A Webhook trigger gets its DocType (the event record) only when the automation is saved.
+	trig = next(
+		(t for t in triggers if isinstance(t, dict) and (t.get("reference_doctype") or t.get("trigger_type") == WEBHOOK_TRIGGER)),
+		None,
+	)
+	doctype = (trig.get("reference_doctype") or WEBHOOK_EVENT_DOCTYPE) if trig else None
 	if not doctype:
 		frappe.throw(_("Choose a DocType first"))
 	if docname:
