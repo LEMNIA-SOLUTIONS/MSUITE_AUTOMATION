@@ -516,6 +516,20 @@ def send_whatsapp(automation, step, doc, phone=None) -> str | bool:
 	return True
 
 
+def _email_template_values(template_name: str | None) -> dict:
+	if not template_name or not frappe.db.exists("Email Template", template_name):
+		return {}
+	return (
+		frappe.db.get_value(
+			"Email Template",
+			template_name,
+			["subject", "response_html", "response", "email_account", "from_name", "unsubscribe_link"],
+			as_dict=True,
+		)
+		or {}
+	)
+
+
 def render_email(automation, step, doc, vars: dict | None = None) -> dict | None:
 	"""Render email recipient, subject, and body using a permlevel-redacted document snapshot.
 
@@ -526,7 +540,7 @@ def render_email(automation, step, doc, vars: dict | None = None) -> dict | None
 		vars: Optional run variables dict (defaults to ``doc.flags.automation_vars``).
 
 	Returns:
-		dict | None: Rendered ``{"to", "subject", "message"}`` dict, or None if no recipient email.
+		dict | None: Rendered ``{"to", "subject", "message", ...}`` dict, or None if no recipient email.
 	"""
 	from msuite_automation.msuite_automation.engine.notify import _doc_automation_vars, _readable_doc_snapshot
 
@@ -534,15 +548,36 @@ def render_email(automation, step, doc, vars: dict | None = None) -> dict | None
 	recipient = resolve_email(automation, snapshot)
 	if not recipient:
 		return None
+	tpl = _email_template_values(_get(step, "email_template"))
 	context = _render_context(snapshot, snapshot, vars=_doc_automation_vars(doc, vars))
+	recipient_name = (
+		snapshot.get("lead_name")
+		or snapshot.get("first_name")
+		or snapshot.get("customer_name")
+		or snapshot.get("contact_display")
+		or recipient
+	)
+	context.setdefault("recipient_name", recipient_name)
+	context.setdefault(
+		"first_name",
+		snapshot.get("first_name") or (str(recipient_name).split()[0] if recipient_name else ""),
+	)
+	context.setdefault("email_address", recipient)
+	raw_subject = _get(step, "email_subject", "") or tpl.get("subject") or ""
+	raw_body = _get(step, "email_body", "") or tpl.get("response_html") or tpl.get("response") or ""
+	raw_text = tpl.get("response") or ""
 	return {
 		"to": recipient,
-		"subject": frappe.render_template(_get(step, "email_subject", "") or "", context),
-		"message": frappe.render_template(_get(step, "email_body", "") or "", context),
+		"subject": frappe.render_template(raw_subject, context),
+		"message": frappe.render_template(raw_body, context),
+		"text_body": frappe.render_template(raw_text, context) if raw_text else "",
+		"account": _get(step, "email_account") or _get(automation, "email_account") or tpl.get("email_account") or None,
+		"from_name": tpl.get("from_name") or None,
+		"append_unsubscribe": bool(tpl.get("unsubscribe_link", 1)) if tpl else True,
 	}
 
 
-def send_email(automation, step, doc, vars: dict | None = None) -> bool:
+def send_email(automation, step, doc, vars: dict | None = None) -> str | bool:
 	doc_data = _doc_data(doc)
 	msg = render_email(automation, step, doc, vars=vars)
 	if not msg:
@@ -552,6 +587,36 @@ def send_email(automation, step, doc, vars: dict | None = None) -> bool:
 		return False
 	if is_opted_out("Email", msg["to"]):
 		raise RecipientOptedOut(msg["to"])
+
+	email_app = channel_app("Email")
+	if email_app and hasattr(email_app, "send_email_message"):
+		attachments = None
+		if _get(step, "attach_print"):
+			import base64
+
+			pdf_bytes = frappe.get_print(
+				doc_data.get("doctype"),
+				doc_data.get("name"),
+				print_format=_get(step, "print_format") or None,
+				as_pdf=True,
+			)
+			attachments = [{
+				"file_name": f"{doc_data.get('name')}.pdf",
+				"content": base64.b64encode(pdf_bytes).decode("ascii"),
+			}]
+		return email_app.send_email_message(
+			to_email=msg["to"],
+			subject=msg["subject"],
+			html_body=msg["message"],
+			text_body=msg.get("text_body") or "",
+			email_account=msg.get("account"),
+			from_name=msg.get("from_name"),
+			attachments=attachments,
+			reference_doctype=doc_data.get("doctype"),
+			reference_name=doc_data.get("name"),
+			append_unsubscribe=msg.get("append_unsubscribe", True),
+		)
+
 	kwargs = {
 		"recipients": [msg["to"]],
 		"subject": msg["subject"],
