@@ -120,6 +120,23 @@ class TestChannelMessageEligibility(unittest.TestCase):
 
 	@patch.object(T, "get_watch_map", return_value={})
 	@patch(f"{EX}.enqueue_run")
+	def test_channel_notice_after_insert_enqueues_run(self, enqueue, _wmap):
+		"""A Channel Notice has no direction rule: its After Insert starts matching automations."""
+		m = {"Channel Notice": {"events": {"After Insert": [["AUTO-NOTICE", "t1"]]}, "fields": []}}
+		doc = frappe._dict(
+			doctype="Channel Notice",
+			name="notice:wamid.1",
+			kind="user_changed_user_id",
+			flags=frappe._dict(in_insert=True),
+		)
+		with patch.object(T, "get_map", return_value=m):
+			T.on_doc_event(doc, "after_insert")
+		enqueue.assert_called_once_with(
+			name="AUTO-NOTICE", trigger_id="t1", doctype="Channel Notice", docname="notice:wamid.1"
+		)
+
+	@patch.object(T, "get_watch_map", return_value={})
+	@patch(f"{EX}.enqueue_run")
 	def test_outbound_insert_never_enqueues_run(self, enqueue, _wmap):
 		"""Outbound Channel Message insert must never enqueue After Insert or Field Change runs."""
 		m = {
