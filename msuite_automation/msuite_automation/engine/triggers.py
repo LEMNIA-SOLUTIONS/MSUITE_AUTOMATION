@@ -224,7 +224,9 @@ def on_doc_event(doc, method: str) -> None:
 			else:
 				enqueue_run(name=name, trigger_id=tid, doctype=doctype, docname=doc.name)
 
-		if entry["fields"] and method in FIELD_EVENTS:
+		# A Channel Message is born with its status, so its first save is not a status change.
+		is_message_birth = doctype == CHANNEL_MESSAGE_DOCTYPE and method == "after_insert"
+		if entry["fields"] and method in FIELD_EVENTS and not is_message_birth:
 			if method == "on_update" and _get(flags, "in_insert"):
 				return  # after_insert already evaluated this save
 			fields = {r[2] for r in entry["fields"]}
