@@ -176,7 +176,10 @@ def _is_trigger_eligible(doc, method: str) -> bool:
 	flags = getattr(doc, "flags", None) or {}
 	if _get(flags, SUPPRESS_SIDE_EFFECTS_FLAG):
 		return False
-	is_insert = method in INSERT_METHODS or (method == "on_update" and bool(_get(flags, IN_INSERT_FLAG)))
+	if method == "before_insert":
+		return False  # the row has no name yet, so a run could not be linked or de-duplicated: use After Insert
+	# Frappe sets flags.in_insert for every event of an insert except after_insert (which has its own entry).
+	is_insert = method in INSERT_METHODS or bool(_get(flags, IN_INSERT_FLAG))
 	if is_insert:
 		return _get(doc, "direction") == CHANNEL_MESSAGE_INSERT_DIRECTION
 	return True

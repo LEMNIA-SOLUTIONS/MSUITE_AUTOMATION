@@ -238,6 +238,7 @@ FIELD_MOBILE_NO = "mobile_no"
 CHANNEL_MESSAGE_DOCTYPE = "Channel Message"
 CHANNEL_MESSAGE_INSERT_DIRECTION = "Inbound"
 CHANNEL_MESSAGE_STATUS_FIELD = "status"
+CHANNEL_MESSAGE_SEND_SAFE_DOC_EVENT = "After Insert"  # the only Channel Message event our own sends never fire
 STATUS_TRIGGER_FORBIDDEN_SEND_STEPS = (
 	SEND_WHATSAPP,
 	SEND_SMS,
@@ -246,9 +247,10 @@ STATUS_TRIGGER_FORBIDDEN_SEND_STEPS = (
 	SEND_IG_CONSENT_TEMPLATE,
 )
 STATUS_TRIGGER_SEND_STEP_ERROR = (
-	"A Channel Message status automation cannot contain send steps "
-	"(Send WhatsApp, Send SMS, Send Email, Send IG Public Reply, or Send IG Consent Template). "
-	"Use Send Webhook or Send Notification instead."
+	"A Channel Message automation that runs on updates, saves or field changes cannot contain send steps "
+	"(Send WhatsApp, Send SMS, Send Email, Send IG Public Reply, or Send IG Consent Template), because "
+	"every send updates a Channel Message and would start it again. "
+	"Use Send Webhook or Send Notification, or start the automation on After Insert."
 )
 MESSAGE_STATUS_FAILED = "failed"  # Channel Message status, compared lower-case
 DELIVERY_FAILED_DEFAULT_ERROR = "Message delivery failed"

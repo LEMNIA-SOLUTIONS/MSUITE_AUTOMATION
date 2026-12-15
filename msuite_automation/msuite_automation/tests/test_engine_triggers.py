@@ -182,6 +182,47 @@ class TestChannelMessageEligibility(unittest.TestCase):
 
 	@patch.object(T, "get_watch_map", return_value={})
 	@patch(f"{EX}.enqueue_run")
+	def test_outbound_insert_never_fires_pre_save_events(self, enqueue, _wmap):
+		"""An outbound message's own insert must not start runs from before_validate, validate or before_save."""
+		m = {
+			"Channel Message": {
+				"events": {"Before Validate": [["A1", "t1"]], "Before Save": [["A2", "t2"]]},
+				"fields": [],
+			}
+		}
+		doc = frappe._dict(
+			doctype="Channel Message", name="CM-OUT-2", direction="Outbound", status="queued",
+			flags=frappe._dict(in_insert=True),
+		)
+		with patch.object(T, "get_map", return_value=m):
+			for method in ("before_validate", "validate", "before_save"):
+				T.on_doc_event(doc, method)
+		enqueue.assert_not_called()
+
+	@patch.object(T, "get_watch_map", return_value={})
+	@patch(f"{EX}.enqueue_run")
+	def test_before_insert_never_enqueues_for_channel_message(self, enqueue, _wmap):
+		"""Before Insert has no document name for a Channel Message, so it never starts a run."""
+		m = {"Channel Message": {"events": {"Before Insert": [["A1", "t1"]]}, "fields": []}}
+		doc = frappe._dict(doctype="Channel Message", name=None, direction="Inbound", flags=frappe._dict())
+		with patch.object(T, "get_map", return_value=m):
+			T.on_doc_event(doc, "before_insert")
+		enqueue.assert_not_called()
+
+	@patch.object(T, "get_watch_map", return_value={})
+	@patch(f"{EX}.enqueue_run")
+	def test_outbound_update_still_fires_save_events(self, enqueue, _wmap):
+		"""Once the row exists, an update of an outbound message (status webhook) can start a run."""
+		m = {"Channel Message": {"events": {"After Save": [["A1", "t1"]]}, "fields": []}}
+		doc = frappe._dict(
+			doctype="Channel Message", name="CM-OUT-3", direction="Outbound", status="sent", flags=frappe._dict()
+		)
+		with patch.object(T, "get_map", return_value=m):
+			T.on_doc_event(doc, "on_update")
+		enqueue.assert_called_once()
+
+	@patch.object(T, "get_watch_map", return_value={})
+	@patch(f"{EX}.enqueue_run")
 	def test_suppressed_row_never_enqueues_run(self, enqueue, _wmap):
 		"""Channel Message with flags.suppress_side_effects fires neither insert nor update triggers."""
 		m = {

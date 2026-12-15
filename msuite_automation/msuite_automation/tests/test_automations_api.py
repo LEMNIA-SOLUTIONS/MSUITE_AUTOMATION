@@ -632,6 +632,37 @@ class TestAutomationsApi(unittest.TestCase):
 				with self.assertRaises(frappe.ValidationError):
 					api.save_automation(payload)
 
+	def _channel_message_trigger_payload(self, trigger: dict, step_type: str) -> dict:
+		"""Build a one-trigger, one-step payload on ``Channel Message`` for the guard tests."""
+		payload = self._channel_message_status_payload({"step_id": "s1", "step_type": step_type})
+		payload["triggers"] = [{"trigger_id": "t1", "reference_doctype": "Channel Message", **trigger}]
+		return payload
+
+	def test_update_style_triggers_with_send_steps_rejected(self):
+		"""Every Channel Message trigger a send can start again is refused with a send step."""
+		cases = [
+			{"trigger_type": "Field Change", "field": "status", "to_value": "delivered"},
+			{"trigger_type": "Field Change", "field": "status_error"},
+			{"trigger_type": "Document Event", "doc_event": "After Save"},
+			{"trigger_type": "Document Event", "doc_event": "Before Save"},
+			{"trigger_type": "Document Event", "doc_event": "Before Validate"},
+		]
+		for trigger in cases:
+			with self.subTest(trigger=trigger):
+				payload = self._channel_message_trigger_payload(trigger, "Send WhatsApp")
+				with self.assertRaises(frappe.ValidationError):
+					api.save_automation(payload)
+
+	def test_update_trigger_with_webhook_allowed_on_any_event(self):
+		"""Webhook steps stay allowed behind update-style triggers."""
+		payload = self._channel_message_trigger_payload(
+			{"trigger_type": "Document Event", "doc_event": "After Save"}, "Send Webhook"
+		)
+		payload["steps"][0].update(
+			webhook_method="POST", webhook_url="https://hooks.example.com/save", webhook_body_mode="Record snapshot"
+		)
+		self.assertTrue(api.save_automation(payload)["name"])
+
 	def test_status_trigger_with_send_webhook_allowed(self):
 		"""Channel Message status trigger with Send Webhook saves cleanly."""
 		payload = self._channel_message_status_payload(
