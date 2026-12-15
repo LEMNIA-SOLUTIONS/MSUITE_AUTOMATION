@@ -347,6 +347,7 @@ def effective_automation(automation, step, doctype):
 		phone_field=phone, email_field=email,
 		whatsapp_account=step.get("whatsapp_account") or automation.whatsapp_account,
 		whatsapp_phone=step.get("whatsapp_phone") or "",
+		email_account=step.get("email_account") or automation.get("email_account"),
 		sms_account=step.get("sms_account") or automation.sms_account,
 		variable_mappings=[m for m in (automation.variable_mappings or []) if (m.get("reference_doctype") or "") in ("", doctype)],
 	)
