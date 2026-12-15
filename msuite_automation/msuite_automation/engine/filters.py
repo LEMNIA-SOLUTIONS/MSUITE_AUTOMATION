@@ -14,6 +14,7 @@ from msuite_automation.msuite_automation.constants import (
 	DEAL_PRIMARY_CONTACT_MOBILE,
 	FIELD_MOBILE_NO,
 )
+from msuite_automation.msuite_automation.engine.webhook_vars import VAR_PREFIX
 
 ALIASES = {"awb_number": "lr_no", "lr_no": "awb_number"}
 
@@ -139,9 +140,14 @@ def resolve_virtual_phone(doc) -> str | None:
 
 
 def field_value(doc, field: str):
-	"""Value of `field` on doc, reading virtual fields from VIRTUAL_FIELD_RESOLVERS."""
+	"""Value of `field` on doc, reading ``$var.<name>`` from ``doc.flags.automation_vars`` or virtual fields."""
 	if not doc or not field:
 		return None
+	if isinstance(field, str) and field.startswith(VAR_PREFIX):
+		var_name = field[len(VAR_PREFIX):]
+		flags = getattr(doc, "flags", None)
+		avars = getattr(flags, "automation_vars", None) if flags is not None else None
+		return avars.get(var_name, "") if isinstance(avars, dict) else ""
 	doc_dt = _get(doc, "doctype")
 	resolver = get_virtual_field_resolver(doc_dt, field)
 	if resolver and resolver.get("resolve"):

@@ -83,12 +83,39 @@ class TestChannels(unittest.TestCase):
 			channels.send_whatsapp(*self._wa_fixture(tpl))
 		self.assertIsNone(ctx.exception.channel_message)
 
+	@patch(f"{CH}.channel_app", return_value=None)
 	@patch(f"{CH}.frappe.sendmail")
-	def test_send_email(self, sendmail):
+	def test_send_email(self, sendmail, _ch_app):
 		a = frappe._dict(name="MA-1", email_field="email_id")
 		step = frappe._dict(step_id="e", email_subject="Hi {{ doc.name }}", email_body="B", attach_print=0)
 		self.assertTrue(channels.send_email(a, step, frappe._dict(doctype="ToDo", name="T1", email_id="a@b.c")))
 		self.assertEqual(sendmail.call_args.kwargs["subject"], "Hi T1")
+
+	@patch(f"{CH}._email_template_values")
+	@patch(f"{CH}.channel_app")
+	def test_send_email_via_channel_app_with_template(self, ch_app, tpl_values):
+		email_mod = MagicMock()
+		email_mod.is_suppressed.return_value = False
+		email_mod.send_email_message.return_value = "CM-EMAIL-1"
+		ch_app.return_value = email_mod
+		tpl_values.return_value = {
+			"subject": "Welcome {{ first_name }}",
+			"response_html": "<p>Hello {{ recipient_name }}</p>",
+			"response": "Hello {{ recipient_name }}",
+			"email_account": "sales@example.com",
+			"from_name": "Sales",
+			"unsubscribe_link": 1,
+		}
+		a = frappe._dict(name="MA-1", email_field="email_id", email_account="override@example.com")
+		step = frappe._dict(step_id="e", email_template="TPL-1", email_subject="", email_body="", attach_print=0)
+		doc = frappe._dict(doctype="CRM Lead", name="L1", email_id="lead@example.com", first_name="Asha")
+		self.assertEqual(channels.send_email(a, step, doc), "CM-EMAIL-1")
+		kwargs = email_mod.send_email_message.call_args.kwargs
+		self.assertEqual(kwargs["to_email"], "lead@example.com")
+		self.assertEqual(kwargs["subject"], "Welcome Asha")
+		self.assertEqual(kwargs["html_body"], "<p>Hello Asha</p>")
+		self.assertEqual(kwargs["email_account"], "override@example.com")
+		self.assertEqual(kwargs["from_name"], "Sales")
 
 	def test_email_missing_recipient(self):
 		a = frappe._dict(name="MA-1", email_field=None)

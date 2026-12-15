@@ -1,12 +1,14 @@
 {
  "actions": [], "creation": "2026-09-24 12:00:00.000000", "doctype": "DocType", "editable_grid": 1, "engine": "InnoDB",
  "field_order": ["trigger_id", "label", "trigger_type", "reference_doctype", "doc_event", "field", "from_value", "to_value",
-  "date_field", "offset_days", "offset_direction", "schedule_frequency", "filter_logic", "condition", "pos_x", "pos_y"],
+  "date_field", "offset_days", "offset_direction", "schedule_frequency", "filter_logic", "condition",
+  "webhook_hook_id", "webhook_secret", "webhook_auth", "webhook_dedupe_path", "webhook_mappings",
+  "pos_x", "pos_y"],
  "fields": [
   {"fieldname": "trigger_id", "fieldtype": "Data", "label": "Trigger ID", "reqd": 1, "read_only": 1},
   {"fieldname": "label", "fieldtype": "Data", "label": "Label", "in_list_view": 1},
   {"fieldname": "trigger_type", "fieldtype": "Select", "label": "Trigger Type", "in_list_view": 1, "default": "Field Change",
-   "options": "Document Event\nField Change\nDate Based\nSchedule"},
+   "options": "Document Event\nField Change\nDate Based\nSchedule\nWebhook"},
   {"fieldname": "reference_doctype", "fieldtype": "Link", "label": "DocType", "options": "DocType", "in_list_view": 1},
   {"fieldname": "doc_event", "fieldtype": "Select", "label": "Event",
    "options": "\nBefore Insert\nAfter Insert\nBefore Validate\nBefore Save\nAfter Save\nBefore Submit\nAfter Submit\nBefore Cancel\nAfter Cancel\nOn Trash\nAfter Delete\nBefore Save (Submitted Document)\nAfter Save (Submitted Document)"},
@@ -20,6 +22,11 @@
    "options": "\nAll\nHourly\nDaily\nWeekly\nMonthly\nYearly\nHourly Long\nDaily Long\nWeekly Long\nMonthly Long"},
   {"fieldname": "filter_logic", "fieldtype": "Select", "label": "Match", "options": "All\nAny", "default": "All"},
   {"fieldname": "condition", "fieldtype": "Code", "label": "Condition", "options": "Python Expression", "permlevel": 1},
+  {"fieldname": "webhook_hook_id", "fieldtype": "Data", "label": "Webhook Hook ID", "read_only": 1, "search_index": 1, "depends_on": "eval:doc.trigger_type=='Webhook'"},
+  {"fieldname": "webhook_secret", "fieldtype": "Password", "label": "Webhook Secret", "depends_on": "eval:doc.trigger_type=='Webhook'"},
+  {"fieldname": "webhook_auth", "fieldtype": "Select", "label": "Webhook Auth", "options": "MSuite signature\nBearer token", "default": "MSuite signature", "depends_on": "eval:doc.trigger_type=='Webhook'"},
+  {"fieldname": "webhook_dedupe_path", "fieldtype": "Data", "label": "Dedupe JSON Path", "depends_on": "eval:doc.trigger_type=='Webhook'"},
+  {"fieldname": "webhook_mappings", "fieldtype": "Table", "label": "Payload Mappings", "options": "Automation Webhook Mapping", "depends_on": "eval:doc.trigger_type=='Webhook'"},
   {"fieldname": "pos_x", "fieldtype": "Float", "label": "X"},
   {"fieldname": "pos_y", "fieldtype": "Float", "label": "Y"}
  ],

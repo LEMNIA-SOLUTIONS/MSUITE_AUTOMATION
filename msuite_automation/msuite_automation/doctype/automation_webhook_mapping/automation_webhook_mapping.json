@@ -1,0 +1,12 @@
+{
+ "actions": [], "creation": "2026-12-09 12:00:00.000000", "doctype": "DocType", "editable_grid": 1, "engine": "InnoDB",
+ "field_order": ["json_path", "variable_name", "fallback_value"],
+ "fields": [
+  {"fieldname": "json_path", "fieldtype": "Data", "label": "JSON Path", "reqd": 1, "in_list_view": 1, "description": "Dotted keys and list indexes, for example data.items.0.id"},
+  {"fieldname": "variable_name", "fieldtype": "Data", "label": "Variable Name", "reqd": 1, "in_list_view": 1},
+  {"fieldname": "fallback_value", "fieldtype": "Data", "label": "Fallback Value", "in_list_view": 1}
+ ],
+ "istable": 1, "links": [], "modified": "2026-12-09 12:00:00.000000", "modified_by": "Administrator",
+ "module": "MSuite Automation", "name": "Automation Webhook Mapping", "owner": "Administrator", "permissions": [],
+ "sort_field": "modified", "sort_order": "DESC", "states": []
+}

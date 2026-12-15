@@ -1,0 +1,24 @@
+{
+ "actions": [], "autoname": "AWE-.YYYY.-.#####", "creation": "2026-12-09 12:00:00.000000", "doctype": "DocType", "engine": "InnoDB",
+ "field_order": ["hook_id", "automation", "trigger_id", "delivery_id", "payload_hash", "status", "received_at", "source_ip", "payload", "headers"],
+ "fields": [
+  {"fieldname": "hook_id", "fieldtype": "Data", "label": "Hook ID", "search_index": 1, "in_list_view": 1, "read_only": 1},
+  {"fieldname": "automation", "fieldtype": "Link", "label": "Automation", "options": "Messaging Automation", "in_list_view": 1, "search_index": 1, "read_only": 1},
+  {"fieldname": "trigger_id", "fieldtype": "Data", "label": "Trigger ID", "read_only": 1},
+  {"fieldname": "delivery_id", "fieldtype": "Data", "label": "Delivery ID", "read_only": 1},
+  {"fieldname": "payload_hash", "fieldtype": "Data", "label": "Payload Hash", "search_index": 1, "read_only": 1},
+  {"fieldname": "status", "fieldtype": "Select", "label": "Status", "options": "Received\nQueued\nIgnored\nFailed", "default": "Received", "in_list_view": 1, "search_index": 1, "read_only": 1},
+  {"fieldname": "received_at", "fieldtype": "Datetime", "label": "Received At", "in_list_view": 1, "read_only": 1},
+  {"fieldname": "source_ip", "fieldtype": "Data", "label": "Source IP", "read_only": 1},
+  {"fieldname": "payload", "fieldtype": "JSON", "label": "Payload", "read_only": 1},
+  {"fieldname": "headers", "fieldtype": "JSON", "label": "Headers", "read_only": 1}
+ ],
+ "in_create": 1, "links": [], "modified": "2026-12-09 12:00:00.000000", "modified_by": "Administrator",
+ "module": "MSuite Automation", "name": "Automation Webhook Event", "owner": "Administrator",
+ "permissions": [
+  {"read": 1, "report": 1, "role": "System Manager"},
+  {"read": 1, "report": 1, "role": "MSuite Admin"},
+  {"read": 1, "report": 1, "role": "WhatsApp Manager"}
+ ],
+ "sort_field": "creation", "sort_order": "DESC", "states": [], "track_changes": 0
+}

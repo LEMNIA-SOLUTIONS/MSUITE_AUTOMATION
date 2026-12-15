@@ -42,7 +42,11 @@ order_status_changed_listeners = [
 	"msuite_automation.msuite_automation.engine.triggers.on_order_status_changed",
 ]
 
-default_log_clearing_doctypes = {"Messaging Automation Run": 90}
+default_log_clearing_doctypes = {
+	"Messaging Automation Run": 90,
+	"Automation Webhook Delivery": 90,
+	"Automation Webhook Event": 90,
+}
 
 scheduler_events = {
 	"cron": {

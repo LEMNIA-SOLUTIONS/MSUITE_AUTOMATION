@@ -2,6 +2,11 @@
 
 MSuite Automation for the MSuite platform: event triggers, filters, multi-step actions, and visual workflow execution.
 
+#### Desk Workspace (Backend-only installs)
+- Ships the `MSuite Automation` Desk Workspace (`msuite_automation/workspace/msuite_automation/msuite_automation.json`) so backend-only installs without `msuite_frontend` can navigate directly in Frappe Desk.
+- Links `Messaging Automation` and `Messaging Automation Run` (`Automation Event Outbox` remains Admin-only per `msuite_core.services.permissions.roles`).
+- Visible to `System Manager`, `MSuite Admin`, `WhatsApp Manager`, and `WhatsApp User`. No custom reports are shipped.
+
 #### Features & Permissions
 - **Automation Condition Edit Permissions**: `get_condition_edit_access` validates role write access, document ownership (for specific automations), and permlevel 1 permissions before allowing condition modifications.
 - **Target & Account Row-Level Access (H20, H21)**: `save_automation` and `MessagingAutomation.validate` verify `read` permission on every trigger's `reference_doctype` (and `reference_name` if set) and authorize configured `sms_account` values (including step overrides, or the default `SMS Account` for unnamed `Send SMS` steps) via `authorize_account`. At runtime, `executor._load_doc` checks `frappe.has_permission(doctype, "read", doc=doc, user=automation.owner)` and marks denied runs `Skipped` with reason `owner_cannot_read_target`; `notify.render_notify`, `channels.render_sms`, and `channels.render_email` omit fields whose `permlevel` the owner cannot read; `channels.send_sms` resolves and authorizes the named or default SMS Account for `automation.owner` before rendering or sending.
@@ -71,9 +76,9 @@ These endpoints return the value directly. They do not use the `{ok, data, error
 |---|---|---|---|
 | `get_automations` | GET | `search`, `trigger_type`, `enabled` (`1` or `0`), `reference_doctype`, `start`, `page_length` | `{"items": [...], "total_count": n}`. Each item: `name`, `title`, `disabled`, `trigger_type`, `reference_doctype`, `trigger_types`, `doctypes`, `when_summary`, `channels`, `last_run`, `modified`. |
 | `get_automation` | GET | `name` | The document with all child tables. |
-| `save_automation` | POST | `doc` (JSON). Include `name` to update. | `{"name": ...}` |
+| `save_automation` | POST | `doc` (JSON). Include `name` to update. | `{"name": ...}` (plus `"webhook_secrets": {<trigger_id>: <secret>}` when new `Webhook` secrets are created) |
 | `toggle_automation` | POST | `name`, `enabled` (`1` or `0`) | `{"name": ..., "disabled": 0 or 1}` |
-| `duplicate_automation` | POST | `name` | `{"name": <copy>}`. The copy is off and titled "<title> (copy)". |
+| `duplicate_automation` | POST | `name` | `{"name": <copy>}` (plus `"webhook_secrets": {trigger_id: secret}` when Webhook triggers are provisioned with fresh hook IDs and secrets). The copy is off and titled "<title> (copy)". |
 | `delete_automation` | POST | `name` | `{"name": ...}` |
 | `bulk_delete_automations` | POST | `names` (list) | `{"deleted": [...], "failed": [{"name", "error"}]}` |
 | `get_runs` | GET | `name`, `limit` (default `RUN_LIST_DEFAULT_LIMIT` = 10, at most `RUN_LIST_MAX_LIMIT` = 50) | Runs, newest first: `name`, `status`, `trigger_id`, `reference_doctype`, `reference_name`, `creation`, `resume_at`, `sent_count`, `log`, `error`, `delivery_failed`. |
@@ -83,14 +88,20 @@ These endpoints return the value directly. They do not use the `{ok, data, error
 | `get_reference_doctypes` | GET | none | DocType names the user can read. |
 | `get_doctype_fields` | GET | `doctype` | Field metadata for pickers: `fieldname`, `label`, `fieldtype`, `options`, `reqd`. |
 | `get_ig_step_meta` | GET | none | Instagram step limits and `templates_enabled`. |
+| `get_webhook_step_meta` | GET | none | `methods`, `body_modes`, `timeout` (`default`, `min`, `max`), `max_headers`, `secret_mask`. |
+| `send_test_webhook` | POST | `doc`, `step_id`, `docname` (optional), `body_override` (optional) | `request`, `response`, `verdict`, `error`, `variables`. Rate limited to 10 calls per minute per user. |
+| `rotate_webhook_secret` | POST | `name`, `trigger_id` | `{"secret": <new secret>}`. Invalidates the old secret at once. |
+| `get_inbound_webhook_info` | GET | `name`, `trigger_id` | `url`, `auth`, `recent_events` (up to 20), `curl`. |
+| `simulate_inbound` | POST | `name`, `trigger_id`, `payload` (JSON string) | Dry-run preview of the inbound payload. Creates no event or run. |
 | `get_condition_edit_access` | GET | `name` (optional) | `true` when the user may edit trigger conditions. |
+| `msuite_automation.msuite_automation.engine.webhook_vars.get_available_variables` | GET | `name` (optional), `doc` (optional), `node_id` | Sorted list of `$var.` variable names set upstream of `node_id`. |
 
 **`doc` for `save_automation`.**
 
 - Fields: `title` (required), `description`, `disabled`, `send_frequency` (`Every time`, `Once per day`, `Once per document`), `filter_logic`, `phone_field`, `email_field`, `whatsapp_account`, `sms_account`, `skip_return_documents`.
 - Child tables: `triggers`, `filters`, `steps`, `edges`, `variable_mappings`, `recipients`, `notes`.
-- Trigger types: `Document Event`, `Field Change`, `Date Based`, `Schedule`.
-- Step types: `Send WhatsApp`, `Send Email`, `Send SMS`, `Wait`, `Wait for Event`, `If/Else`, `Switch`, `Update Field`, `Add to Recipient List`, `Send IG Public Reply`, `Send IG Consent Template`, `Send Notification`.
+- Trigger types: `Document Event`, `Field Change`, `Date Based`, `Schedule`, `Webhook`.
+- Step types: `Send WhatsApp`, `Send Email`, `Send SMS`, `Wait`, `Wait for Event`, `If/Else`, `Switch`, `Update Field`, `Add to Recipient List`, `Send IG Public Reply`, `Send IG Consent Template`, `Send Notification`, `Send Webhook`.
 - A user without permission level 1 write access cannot change a trigger `condition`. MSuite keeps the saved condition and ignores the one sent.
 
 **Mention automation.** Use a `Document Event` trigger on `Social Mention` with `doc_event` `After Insert`, and a `Send IG Public Reply` step with `ig_reply_text`. The Instagram steps need every trigger to be a `Social Mention` trigger. Turning the automation on makes MSuite reply publicly to every new mention on accounts with a live token.
@@ -105,7 +116,185 @@ These endpoints return the value directly. They do not use the `{ok, data, error
 }
 ```
 
-The full field reference, with every trigger and step field, is in `docs/flavorz-msuite-api-for-sagar.md` in the workspace root.
+The full field reference, with every trigger and step field, is in section 22.5 of `docs/MSUITE_SYSTEM_GUIDE.md` in the workspace root.
+
+#### Webhooks
+
+Webhooks work in both directions. An outbound `Send Webhook` step sends an HTTP request to an external URL when an automation runs. An inbound `Webhook` trigger receives an HTTP POST from an external system and starts an automation run.
+
+**Outbound `Send Webhook` step fields (`Automation Step`):**
+
+| Field | Type | Default / Limits | Notes |
+|---|---|---|---|
+| `webhook_method` | Select | `POST` | Allowed: `GET`, `POST`, `PUT`, `PATCH`, `DELETE`. |
+| `webhook_url` | Small Text | required | Must use `https://`. Jinja allowed. |
+| `webhook_headers` | Table (`Automation Webhook Header`) | max `20` rows | `header_name` (Data), `header_value` (Password, Jinja allowed). |
+| `webhook_query` | Code (JSON) | `{}` | JSON object. String values render Jinja. |
+| `webhook_body_mode` | Select | `Record snapshot` | `Record snapshot`, `Custom JSON`, or `None`. `GET` requires `None`. |
+| `webhook_body` | Code (JSON) | required for `Custom JSON` | Must parse as a JSON object. String values render Jinja. |
+| `webhook_signing_secret` | Password | empty (unsigned) | Signs the request with HMAC-SHA256. |
+| `webhook_timeout` | Int | `10` s (`1` to `30`) | `0` or blank uses `10` s. Values above `30` clamp to `30` s. |
+| `webhook_retry_ambiguous` | Check | `0` | When `1`, retries ambiguous failures (at-least-once). |
+| `webhook_mappings` | Table (`Automation Webhook Mapping`) | optional | Maps 2xx JSON response paths into `$var.<name>`. |
+
+**Body modes and default envelope:**
+- `Record snapshot` builds a JSON envelope with the readable fields of the record (`_readable_doc_snapshot`). Fields in `WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS` (`raw_payload`) are removed. Record text is inserted as data and is never rendered as Jinja.
+- `Custom JSON` parses a JSON object and renders Jinja in its string values.
+- `None` sends no body.
+- Maximum request body size is `1048576` bytes (`WEBHOOK_MAX_REQUEST_BYTES`). Larger bodies fail the step with `request too large` and send nothing.
+- Maximum response body size is `262144` bytes (`WEBHOOK_MAX_RESPONSE_BYTES`). The run log keeps at most `2000` characters (`WEBHOOK_LOG_RESPONSE_CHARS`).
+
+Example `Record snapshot` body for a `Social Mention`:
+
+```json
+{
+  "event": "Social Mention.after_insert",
+  "automation": "MA-2026-0001",
+  "run": "RUN-0042",
+  "step": "s1",
+  "occurred_at": "2026-12-09T10:00:00Z",
+  "record": {
+    "doctype": "Social Mention",
+    "name": "instagram:comment_mention:1789",
+    "fields": {
+      "platform": "Instagram",
+      "interaction_type": "comment_mention",
+      "username": "anna",
+      "text": "Love this product"
+    }
+  }
+}
+```
+
+**Headers added by MSuite:**
+- `User-Agent: MSuite-Webhook/1.0`
+- `Content-Type: application/json` (when a body is present)
+- `X-MSuite-Idempotency-Key`: 40-character SHA-1 hex delivery key, identical across every attempt of the same event
+- `X-MSuite-Timestamp`: epoch milliseconds string (when `webhook_signing_secret` is set)
+- `X-MSuite-Signature`: 64-character hex HMAC-SHA256 signature (when `webhook_signing_secret` is set)
+- `X-MSuite-Test: true` (on `send_test_webhook` calls only)
+
+User headers cannot use `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `TE`, `Trailer`, or any `X-MSuite-*` header. Header values are stored as `Password` fields and never appear in the run log, Error Log, `get_automation`, `test_automation`, or `send_test_webhook`.
+
+**Signature scheme:**
+MSuite computes `hex(HMAC-SHA256(secret, timestamp + "." + raw_body))`. The signed string contains no method and no URL, so reverse proxies do not break verification.
+
+Verified Python receiver check:
+
+```python
+import hashlib, hmac
+
+def verify_signature(secret: str, timestamp: str, raw_body: bytes, signature: str) -> bool:
+    source = f"{timestamp}.".encode("utf-8") + raw_body
+    digest = hmac.new(secret.encode("utf-8"), source, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(digest.encode("utf-8"), signature.encode("utf-8"))
+```
+
+Verified Node.js receiver check:
+
+```javascript
+const crypto = require("crypto");
+
+function verifySignature(secret, timestamp, rawBody, signature) {
+  const digest = crypto
+    .createHmac("sha256", secret)
+    .update(Buffer.concat([Buffer.from(`${timestamp}.`, "utf8"), rawBody]))
+    .digest("hex");
+  const expected = Buffer.from(digest, "utf8");
+  const received = Buffer.from(String(signature), "utf8");
+  // timingSafeEqual throws when the lengths differ, so check the length first.
+  return expected.length === received.length && crypto.timingSafeEqual(expected, received);
+}
+```
+
+**Retry rules:**
+
+| Outcome | Condition | Ledger state | Step behavior |
+|---|---|---|---|
+| Sent | HTTP `2xx` | `Sent` | Step succeeds (`step_sent`). |
+| Safe retry | Connect, DNS, or TLS error before send, HTTP `429`, HTTP `503` | `Failed` | Raises `SendRetry` with delays `60`, `300`, `1800` seconds. |
+| Ambiguous | Read timeout or reset after send, HTTP `>= 500` (other than `503`), response over `262144` bytes | `Unknown` (or `Failed` if `webhook_retry_ambiguous` is `1`) | Fails with `delivery unknown: <reason>` and never resends automatically unless `webhook_retry_ambiguous` is `1`. |
+| Definitive failure | Other `4xx`, `3xx`, invalid URL, or invalid input | `Failed` | Fails (`step_error`) and never retries. |
+
+**No-duplicate guarantee (delivery ledger):**
+Each step execution builds a `delivery_key` from `sha1(automation | step_id | reference_doctype | reference_name | event_version | discriminator | value)` separated by `\x1f`. Before sending, `webhook_ledger.claim` inserts an `Automation Webhook Delivery` row in state `Sending` and commits.
+- `Sent`: returns `skipped: duplicate` without calling the URL.
+- `Sending` newer than `300` seconds (`WEBHOOK_SENDING_STALE_SECONDS`): returns `skipped: in flight`.
+- `Sending` older than `300` seconds: flips to `Unknown` and returns `skipped: delivery unknown`.
+- `Unknown`: returns `skipped: delivery unknown` automatically. Calling `retry_run` re-claims an `Unknown` row once.
+- `Failed`: re-claims atomically and increments `attempts`.
+- `retry_run` never resends a `Sent` delivery.
+
+**Security and SSRF protection:**
+Outbound requests allow public `https://` URLs on port `443` only. `localhost`, loopback, link-local, cloud metadata hosts (`169.254.169.254`, `metadata.google.internal`, `fd00:ec2::254`), private IPv4/IPv6 ranges, and DNS results pointing to them are blocked. Redirects are never followed.
+
+**Test request and dry run:**
+- `send_test_webhook(doc, step_id, docname=None, body_override=None)` sends one live request with `X-MSuite-Test: true` using the same SSRF guard and signer. It writes no ledger row, creates no run, and ignores the monthly run gate. Masked secrets (`********`) resolve from the saved automation.
+- `test_automation(doc, docname, trigger_id)` previews the rendered `method`, `url`, `header_names`, `query`, `body`, and URL safety verdict without sending HTTP or writing logs.
+
+**Response and payload variables (v2):**
+`Automation Webhook Mapping` rows on a `Webhook` trigger or a `Send Webhook` step extract values from JSON using dotted paths (`json_path`, for example `data.risk_score` or `items.0.id`) into `variable_name` (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`). Missing paths use `fallback_value` or `""`. Lists and objects serialize as JSON. Values truncate to `1000` characters (`WEBHOOK_MAX_VAR_CHARS`).
+- Use `$var.<name>` in `If/Else` rules, `Switch` fields, and whole-value `Update Field` mappings.
+- Use `{{ vars.<name> }}` in step templates.
+- Limitations: outbound mappings run only on `2xx` responses with a JSON `Content-Type`. A `Send Webhook` step skipped as `duplicate`, `in flight`, or `delivery unknown` makes no request and sets no variables. Variable values are treated as data, never as templates.
+
+**Inbound `Webhook` trigger:**
+- URL format: `POST https://<site>/api/method/msuite_automation.msuite_automation.api.webhooks.receive?hook=<webhook_hook_id>`. The `hook` parameter must be in the URL query string.
+- Auth modes (`webhook_auth`): `MSuite signature` (default, `X-MSuite-Timestamp` within `300000` ms skew and `X-MSuite-Signature`) or `Bearer token` (`Authorization: Bearer <secret>`).
+- Secret handling: `save_automation` returns `webhook_secrets` once when a new secret is generated. `get_automation` returns `********`. `rotate_webhook_secret` generates a new secret and invalidates the old one at once.
+- Signed `curl` example with `openssl`:
+
+```bash
+TS=$(date +%s000)
+BODY='{"event":"invoice.paid","id":"INV-1"}'
+SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac '<SECRET>' | awk '{print $NF}')
+curl -X POST 'https://<site>/api/method/msuite_automation.msuite_automation.api.webhooks.receive?hook=<HOOK_ID>' \
+  -H 'Content-Type: application/json' \
+  -H "X-MSuite-Timestamp: $TS" \
+  -H "X-MSuite-Signature: $SIG" \
+  -d "$BODY"
+```
+
+- Success response: HTTP `202` with body `{"message": {"events": ["AWE-..."]}}`.
+- Error status codes: `400` (invalid UTF-8, invalid JSON, `[]`, `null`, scalar, non-object array item, or over `100` items), `401` (missing or invalid auth), `404` (missing, unknown, or disabled hook), `413` (body over `1048576` bytes), `429` (rate limit exceeded), `503` (hash-dedupe lock timeout). Operators should also cap request size at the reverse proxy (for example nginx `client_max_body_size`) because Frappe reads the full request body before the receiver runs.
+- Deduplication: single-object requests check `X-MSuite-Delivery-Id`, then `webhook_dedupe_path` (arrays skip the header and check `webhook_dedupe_path`), truncated to `140` characters and unique per `(hook_id, delivery_id)`. Requests without an explicit ID deduplicate by SHA-256 of the serialized item within `600` seconds (`WEBHOOK_INBOUND_DEDUPE_WINDOW_SECONDS`).
+- Rate limits (configurable in `site_config.json`): `msuite_webhook_inbound_rate_per_ip` (default `120` per minute) and `msuite_webhook_inbound_rate_per_hook` (default `600` per minute).
+- Helpers: `get_inbound_webhook_info(name, trigger_id)` returns the URL, auth mode, last `20` events, and a `curl` command. `simulate_inbound(name, trigger_id, payload)` runs a dry run without creating an event or run.
+
+**Backend-only install:**
+Every webhook feature works through Frappe Desk or `save_automation` without `msuite_frontend`. None of the webhook backend modules import `msuite_frontend`.
+
+Example `Social Mention` automation JSON for `save_automation`:
+
+```json
+{
+  "title": "Forward Social Mentions",
+  "disabled": 0,
+  "send_frequency": "Every time",
+  "triggers": [
+    {
+      "trigger_id": "t1",
+      "trigger_type": "Document Event",
+      "reference_doctype": "Social Mention",
+      "doc_event": "After Insert"
+    }
+  ],
+  "steps": [
+    {
+      "step_id": "s1",
+      "step_type": "Send Webhook",
+      "webhook_method": "POST",
+      "webhook_url": "https://hooks.example.com/mentions",
+      "webhook_body_mode": "Record snapshot",
+      "webhook_timeout": 10,
+      "webhook_signing_secret": "replace-with-secret"
+    }
+  ],
+  "edges": [
+    {"source_id": "t1", "source_handle": "", "target_id": "s1"}
+  ]
+}
+```
 
 ### Broadcast Integration
 
