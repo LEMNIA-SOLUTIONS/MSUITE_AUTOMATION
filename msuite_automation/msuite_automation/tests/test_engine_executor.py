@@ -688,3 +688,92 @@ class TestFailedRunCap(unittest.TestCase):
 		entry = next(e for e in log if e["step_id"] == "wa")
 		self.assertEqual(entry["result"], "sent")
 		self.assertEqual(entry.get("message"), "CM-AUT-120-VAL")
+
+
+class TestChannelMessageSnapshot(unittest.TestCase):
+	"""Verify Send Webhook default snapshot excludes provider payloads for Channel Message."""
+
+	def setUp(self):
+		"""Track created records for cleanup."""
+		frappe.set_user("Administrator")
+		self.automations: list[str] = []
+		self.messages: list[str] = []
+
+	def tearDown(self):
+		"""Delete committed delivery ledger rows, runs, automations, and messages."""
+		from msuite_automation.msuite_automation import constants as C
+
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		for auto_name in self.automations:
+			frappe.db.delete(C.WEBHOOK_DELIVERY_DOCTYPE, {"automation": auto_name})
+			for run in frappe.get_all(RUN_DOCTYPE, filters={"automation": auto_name}, pluck="name"):
+				frappe.db.delete("Automation Run Path", {"parent": run})
+				frappe.db.delete(RUN_DOCTYPE, {"name": run})
+			if frappe.db.exists(C.DOCTYPE, auto_name):
+				frappe.delete_doc(C.DOCTYPE, auto_name, force=True, ignore_permissions=True)
+		for msg_name in self.messages:
+			if frappe.db.exists("Channel Message", msg_name):
+				frappe.delete_doc("Channel Message", msg_name, force=True, ignore_permissions=True)
+		frappe.db.commit()
+
+	def test_channel_message_snapshot_hides_provider_payload(self):
+		"""Record snapshot omits platform_payload and bot_meta while keeping message fields."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_automation.msuite_automation.engine import webhook as W
+
+		auto_name = make(
+			[
+				{
+					"step_id": "wh",
+					"step_type": C.SEND_WEBHOOK,
+					"webhook_method": "POST",
+					"webhook_url": "https://hooks.example.com/in",
+					"webhook_body_mode": C.WEBHOOK_BODY_MODE_SNAPSHOT,
+				}
+			],
+			[("t1", "", "wh")],
+			triggers=[
+				{
+					"trigger_id": "t1",
+					"trigger_type": C.DOCUMENT_EVENT,
+					"reference_doctype": "Channel Message",
+					"doc_event": "After Insert",
+				}
+			],
+		)
+		self.automations.append(auto_name)
+
+		cm = frappe.get_doc(
+			{
+				"doctype": "Channel Message",
+				"channel_type": "WhatsApp",
+				"direction": "Inbound",
+				"status": "received",
+				"text_content": "Hello snapshot",
+				"sender_phone": "+15551234567",
+				"platform_payload": json.dumps({"raw": "provider_secret"}),
+				"bot_meta": json.dumps({"session": "internal_bot_state"}),
+			}
+		)
+		cm.flags.ignore_mandatory = True
+		cm.flags.suppress_side_effects = True
+		cm.insert(ignore_permissions=True, ignore_links=True)
+		self.messages.append(cm.name)
+
+		with (
+			patch.object(W, "request_capped", return_value=(200, {}, b"ok")) as mock_post,
+			patch.object(W, "validate_public_url", return_value=("hooks.example.com", ["93.184.216.34"])),
+		):
+			run_name = executor.run_automation(auto_name, "t1", "Channel Message", cm.name)
+
+		self.assertTrue(run_name)
+		mock_post.assert_called_once()
+		payload = json.loads(mock_post.call_args.kwargs["body"])
+		fields = payload["record"]["fields"]
+		self.assertNotIn("platform_payload", fields)
+		self.assertNotIn("bot_meta", fields)
+		self.assertEqual(fields["text_content"], "Hello snapshot")
+		self.assertEqual(fields["sender_phone"], "+15551234567")
+		self.assertEqual(fields["direction"], "Inbound")
+		self.assertEqual(fields["status"], "received")

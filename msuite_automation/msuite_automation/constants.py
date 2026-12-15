@@ -364,6 +364,10 @@ WEBHOOK_REASON_DUPLICATE = "duplicate"
 WEBHOOK_REASON_IN_FLIGHT = "in flight"
 WEBHOOK_REASON_UNKNOWN = "delivery unknown"
 WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS = ("raw_payload",)  # provider data never sent in the default record snapshot
+CHANNEL_MESSAGE_SNAPSHOT_EXCLUDED_FIELDS = ("platform_payload", "bot_meta")
+WEBHOOK_SNAPSHOT_EXCLUDED_BY_DOCTYPE = {
+	CHANNEL_MESSAGE_DOCTYPE: CHANNEL_MESSAGE_SNAPSHOT_EXCLUDED_FIELDS,
+}
 WEBHOOK_KEY_SEPARATOR = "\x1f"  # ASCII unit separator: cannot appear in a DocType, name or step id
 WEBHOOK_INBOUND_MAX_BYTES = 1048576
 WEBHOOK_INBOUND_MAX_BATCH = 100

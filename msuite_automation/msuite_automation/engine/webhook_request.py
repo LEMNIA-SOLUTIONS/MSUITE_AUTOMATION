@@ -25,6 +25,7 @@ from msuite_automation.msuite_automation.constants import (
 	WEBHOOK_BODY_MODE_NONE,
 	WEBHOOK_BODY_MODE_SNAPSHOT,
 	WEBHOOK_MAX_REQUEST_BYTES,
+	WEBHOOK_SNAPSHOT_EXCLUDED_BY_DOCTYPE,
 	WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS,
 	WEBHOOK_USER_AGENT,
 )
@@ -156,7 +157,7 @@ def _build_body(ctx, step, snapshot: dict, template_ctx: dict, body_override: st
 def _snapshot_envelope(ctx, step, snapshot: dict) -> dict:
 	"""Return the default body: event, ids, time and the readable record fields (spec 5.3)."""
 	doctype = snapshot.get("doctype") or ctx.doc.doctype
-	skip = {"doctype", "name", *WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS}
+	skip = {"doctype", "name", *WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS, *WEBHOOK_SNAPSHOT_EXCLUDED_BY_DOCTYPE.get(doctype, ())}
 	return {
 		"event": f"{doctype}.{_event_slug(ctx)}",
 		"automation": g(ctx.automation, "name"),
