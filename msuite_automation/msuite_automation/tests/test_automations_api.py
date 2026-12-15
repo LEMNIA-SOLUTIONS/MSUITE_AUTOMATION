@@ -297,7 +297,10 @@ class TestAutomationsApi(unittest.TestCase):
 
 		# 4. Successful retry calls enqueue_run with skip_checks=True and returns new run name
 		frappe.db.set_value("Messaging Automation", name, "disabled", 0)
-		ctx_data = {"value": "42", "discriminator": "disc", "doc_dict": {"field": "val"}, "phone": "+919876543210"}
+		ctx_data = {
+			"value": "42", "discriminator": "disc", "doc_dict": {"field": "val"}, "phone": "+919876543210",
+			"event_version": 7, "vars": {"k": "v"},
+		}
 		failed_run = frappe.get_doc({
 			"doctype": "Messaging Automation Run",
 			"automation": name,
@@ -324,6 +327,8 @@ class TestAutomationsApi(unittest.TestCase):
 				phone="+919876543210",
 				retry=True,
 				retry_of=failed_run.name,
+				event_version=7,
+				vars={"k": "v"},
 			)
 
 		# 5. Permission denied for guest
