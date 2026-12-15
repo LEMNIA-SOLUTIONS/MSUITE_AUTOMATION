@@ -33,10 +33,12 @@ from msuite_automation.msuite_automation.constants import (
 )
 from msuite_inbox.inbox.services.channels import messenger_templates
 from msuite_automation.msuite_automation.constants import (
+	CHANNEL_MESSAGE_DOCTYPE, CHANNEL_MESSAGE_STATUS_FIELD,
 	DATE_BASED, DEAL_DOCTYPE, DEAL_PRIMARY_CONTACT_MOBILE, DELIVERY_FAILED_DEFAULT_ERROR, DOCTYPE, DOCUMENT_EVENT, FIELD_CHANGE, MESSAGE_STATUS_FAILED,
 	NOTIFY_CHANNEL_LABEL, RESULT_SKIPPED_PREFIX, RUN_DOCTYPE, RUN_ERROR_MAX,
 	RUN_LIST_DEFAULT_LIMIT, RUN_LIST_MAX_LIMIT, RUN_STATUS_FAILED, RUN_STATUS_SKIPPED, SCHEDULE,
 	SEND_EMAIL, SEND_NOTIFICATION, SEND_SMS, SEND_WHATSAPP, SKIP_MAPPING_CHECK_FLAG,
+	STATUS_TRIGGER_FORBIDDEN_SEND_STEPS, STATUS_TRIGGER_SEND_STEP_ERROR,
 	STEP_OUTCOME_KEY, STEP_STATUS_SKIPPED, WEBHOOK_AUTH_BEARER, WEBHOOK_AUTH_SIGNATURE,
 	WEBHOOK_BODY_MODE_CUSTOM, WEBHOOK_BODY_MODE_SNAPSHOT,
 	WEBHOOK_BODY_MODES, WEBHOOK_DEFAULT_TIMEOUT_SECONDS, WEBHOOK_EVENT_DOCTYPE,
@@ -417,6 +419,57 @@ def _keep_saved_conditions(data: dict) -> bool:
 	return True
 
 
+def _is_channel_message_status_trigger(trigger) -> bool:
+	"""Return True when ``trigger`` watches ``Channel Message.status`` changes.
+
+	Parameters:
+		trigger: Automation Trigger child Document or dictionary.
+
+	Returns:
+		bool: True if trigger_type is Field Change on ``Channel Message`` ``status``.
+
+	Raises:
+		None.
+
+	Side Effects:
+		None.
+	"""
+	get = trigger.get if isinstance(trigger, dict) else lambda key: getattr(trigger, key, None)
+	return (
+		get("trigger_type") == FIELD_CHANGE
+		and get("reference_doctype") == CHANNEL_MESSAGE_DOCTYPE
+		and (get("field") or "").strip() == CHANNEL_MESSAGE_STATUS_FIELD
+	)
+
+
+def _reject_send_steps_for_status_triggers(doc) -> None:
+	"""Refuse automations that place channel send steps behind a Channel Message status trigger.
+
+	Prevents feedback loops where a delivery status change triggers another outbound
+	message. ``Send Webhook`` and ``Send Notification`` remain allowed.
+
+	Parameters:
+		doc: Messaging Automation Document or payload dictionary being saved.
+
+	Returns:
+		None.
+
+	Raises:
+		frappe.ValidationError: If any trigger watches ``Channel Message.status`` and any
+			step has a type in ``STATUS_TRIGGER_FORBIDDEN_SEND_STEPS``.
+
+	Side Effects:
+		None.
+	"""
+	get = doc.get if isinstance(doc, dict) else lambda key: getattr(doc, key, None)
+	if not any(_is_channel_message_status_trigger(t) for t in (get("triggers") or [])):
+		return
+	for step in get("steps") or []:
+		step_type = step.get("step_type") if isinstance(step, dict) else getattr(step, "step_type", None)
+		if step_type in STATUS_TRIGGER_FORBIDDEN_SEND_STEPS:
+			frappe.throw(_(STATUS_TRIGGER_SEND_STEP_ERROR), frappe.ValidationError)
+
+
 @frappe.whitelist(methods=["POST"])
 def save_automation(doc) -> dict:
 	"""Create or update a Messaging Automation, enforcing DocType, target, and SMS account permissions."""
@@ -454,6 +507,7 @@ def save_automation(doc) -> dict:
 	if locked:
 		for r in target.triggers:
 			r.flags.ignore_permlevel_for_fields = ["condition"]
+	_reject_send_steps_for_status_triggers(target)
 	target.save() if not target.is_new() else target.insert()
 	result = {"name": target.name}
 	new_secrets = target.flags.get("new_webhook_secrets")

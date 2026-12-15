@@ -592,3 +592,100 @@ class TestAutomationsApi(unittest.TestCase):
 		self.assertEqual(after["by_trigger"].get("Field Change", 0), before["by_trigger"].get("Field Change", 0) + 1)
 		self.assertIn("ToDo", after["doctypes"])
 		self.assertEqual(after["doctypes"], sorted(after["doctypes"]))
+
+	def _channel_message_status_payload(self, step):
+		"""Build a Channel Message status-change automation payload with one step."""
+		return {
+			"title": "ZZ cm status test",
+			"disabled": 1,
+			"triggers": [
+				{
+					"trigger_id": "t1",
+					"trigger_type": "Field Change",
+					"reference_doctype": "Channel Message",
+					"field": "status",
+					"to_value": "delivered",
+				}
+			],
+			"steps": [step],
+			"edges": [{"source_id": "t1", "source_handle": "", "target_id": step["step_id"]}],
+		}
+
+	def test_status_trigger_with_send_whatsapp_rejected(self):
+		"""Channel Message status trigger with Send WhatsApp is refused with exact error message."""
+		from msuite_automation.msuite_automation.constants import STATUS_TRIGGER_SEND_STEP_ERROR
+
+		payload = self._channel_message_status_payload(
+			{"step_id": "s1", "step_type": "Send WhatsApp"}
+		)
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			api.save_automation(payload)
+		self.assertEqual(str(ctx.exception), STATUS_TRIGGER_SEND_STEP_ERROR)
+
+	def test_status_trigger_with_all_forbidden_send_steps_rejected(self):
+		"""All outbound channel send step types are refused behind a Channel Message status trigger."""
+		from msuite_automation.msuite_automation.constants import STATUS_TRIGGER_FORBIDDEN_SEND_STEPS
+
+		for step_type in STATUS_TRIGGER_FORBIDDEN_SEND_STEPS:
+			with self.subTest(step_type=step_type):
+				payload = self._channel_message_status_payload({"step_id": "s1", "step_type": step_type})
+				with self.assertRaises(frappe.ValidationError):
+					api.save_automation(payload)
+
+	def test_status_trigger_with_send_webhook_allowed(self):
+		"""Channel Message status trigger with Send Webhook saves cleanly."""
+		payload = self._channel_message_status_payload(
+			{
+				"step_id": "s1",
+				"step_type": "Send Webhook",
+				"webhook_method": "POST",
+				"webhook_url": "https://hooks.example.com/status",
+				"webhook_body_mode": "Record snapshot",
+			}
+		)
+		res = api.save_automation(payload)
+		self.assertTrue(res["name"])
+
+	def test_inbound_insert_trigger_with_send_whatsapp_allowed(self):
+		"""Channel Message After Insert trigger (auto-reply) allows Send WhatsApp."""
+		tpl = frappe.get_doc(
+			{
+				"doctype": "WhatsApp Templates",
+				"template_name": "zz_cm_inbound_reply",
+				"category": "UTILITY",
+				"language": "en",
+				"status": "APPROVED",
+				"template": "Hi there",
+			}
+		)
+		tpl.flags.ignore_permissions = True
+		tpl.flags.ignore_validate = True
+		with patch("msuite_whatsapp.services.templates.template_service.push_to_meta"):
+			tpl.insert(ignore_permissions=True)
+
+		payload = {
+			"title": "ZZ cm inbound autoreply",
+			"disabled": 1,
+			"triggers": [
+				{
+					"trigger_id": "t1",
+					"trigger_type": "Document Event",
+					"reference_doctype": "Channel Message",
+					"doc_event": "After Insert",
+				}
+			],
+			"steps": [{"step_id": "s1", "step_type": "Send WhatsApp", "template": tpl.name}],
+			"edges": [{"source_id": "t1", "source_handle": "", "target_id": "s1"}],
+		}
+		res = api.save_automation(payload)
+		self.assertTrue(res["name"])
+
+	def test_status_trigger_with_send_whatsapp_rejected_on_doc_insert(self):
+		"""Desk/Document.insert() also refuses send steps behind a Channel Message status trigger."""
+		from msuite_automation.msuite_automation.constants import STATUS_TRIGGER_SEND_STEP_ERROR
+
+		payload = self._channel_message_status_payload({"step_id": "s1", "step_type": "Send WhatsApp"})
+		doc = frappe.get_doc({"doctype": "Messaging Automation", **payload})
+		with self.assertRaises(frappe.ValidationError) as ctx:
+			doc.insert(ignore_permissions=True)
+		self.assertEqual(str(ctx.exception), STATUS_TRIGGER_SEND_STEP_ERROR)

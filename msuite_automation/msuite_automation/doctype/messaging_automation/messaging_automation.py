@@ -125,6 +125,9 @@ class MessagingAutomation(Document):
 		"""Validate trigger configuration, graph structure, target permissions, and SMS accounts."""
 		self._ensure_ids()
 		self._validate_triggers()
+		from msuite_automation.msuite_automation.api.automations import _reject_send_steps_for_status_triggers
+
+		_reject_send_steps_for_status_triggers(self)
 		self._validate_access_permissions()
 		errors = validate_graph(self.triggers, self.steps, self.edges)
 		if errors:

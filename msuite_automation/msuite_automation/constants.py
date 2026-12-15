@@ -237,6 +237,19 @@ CONTACT_DOCTYPE = "Contact"
 FIELD_MOBILE_NO = "mobile_no"
 CHANNEL_MESSAGE_DOCTYPE = "Channel Message"
 CHANNEL_MESSAGE_INSERT_DIRECTION = "Inbound"
+CHANNEL_MESSAGE_STATUS_FIELD = "status"
+STATUS_TRIGGER_FORBIDDEN_SEND_STEPS = (
+	SEND_WHATSAPP,
+	SEND_SMS,
+	SEND_EMAIL,
+	SEND_IG_PUBLIC_REPLY,
+	SEND_IG_CONSENT_TEMPLATE,
+)
+STATUS_TRIGGER_SEND_STEP_ERROR = (
+	"A Channel Message status automation cannot contain send steps "
+	"(Send WhatsApp, Send SMS, Send Email, Send IG Public Reply, or Send IG Consent Template). "
+	"Use Send Webhook or Send Notification instead."
+)
 MESSAGE_STATUS_FAILED = "failed"  # Channel Message status, compared lower-case
 DELIVERY_FAILED_DEFAULT_ERROR = "Message delivery failed"
 RETRY_MENTION_PENDING = "mention resolution pending"
