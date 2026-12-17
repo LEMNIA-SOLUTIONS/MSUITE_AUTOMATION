@@ -665,16 +665,16 @@ def send_sms(automation, step, doc, vars: dict | None = None) -> bool:
 	auto_name = _get(automation, "name", "Automation")
 	owner = _get(automation, "owner")
 	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
-	sms = channel_app("SMS")
-	if sms:
-		account_name = account_name or sms.get_default_account()
-		if account_name:
-			sms.authorize_account(account_name, user=owner)
-		elif not frappe.has_permission("SMS Account", "read", user=owner):
-			frappe.throw(
-				frappe._("You do not have permission to access this SMS Account."),
-				frappe.PermissionError,
-			)
+	# Without the SMS app there is nothing to send with: fail now, before rendering or checking opt-outs.
+	sms = _require_channel_app("SMS")
+	account_name = account_name or sms.get_default_account()
+	if account_name:
+		sms.authorize_account(account_name, user=owner)
+	elif not frappe.has_permission("SMS Account", "read", user=owner):
+		frappe.throw(
+			frappe._("You do not have permission to access this SMS Account."),
+			frappe.PermissionError,
+		)
 
 	msg = render_sms(automation, step, doc, vars=vars)
 	if not msg:

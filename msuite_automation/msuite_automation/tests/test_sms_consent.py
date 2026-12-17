@@ -135,14 +135,12 @@ class TestAutomationSmsConsent(IntegrationTestCase):
 		step = frappe._dict(step_id="s1", step_type="Send SMS", sms_message="Hello")
 		doc = frappe._dict(doctype="ToDo", name="TODO-CONSENT-1", phone=phone)
 
-		with (
-			_patch_canonical_sms_opt_out(True) as mock_canonical,
-			patch(f"{CH}._require_channel_app") as mock_channel_app,
-		):
+		with _patch_canonical_sms_opt_out(True) as mock_canonical:
+			sms = channels.channel_app("SMS")
 			with self.assertRaises(channels.RecipientOptedOut):
 				channels.send_sms(automation, step, doc)
 			mock_canonical.assert_called_once()
-			mock_channel_app.assert_not_called()
+			sms.send_single.assert_not_called()
 
 	def test_fallback_real_recipient_contact_unsubscribed_sms(self):
 		"""Without msuite_sms, fallback finds real Recipient Contact with unsubscribed_sms=1."""
@@ -235,6 +233,18 @@ class TestAutomationSmsConsent(IntegrationTestCase):
 			mock_canonical.assert_not_called()
 
 
+class TestSmsChannelHook(IntegrationTestCase):
+	def test_the_sms_channel_is_found_through_the_real_hook(self):
+		"""No mocks: the hook the SMS app registers resolves to a module with what Automation calls."""
+		if "msuite_sms" not in frappe.get_installed_apps():
+			self.skipTest("msuite_sms is not installed on this site")
+
+		sms = channels.channel_app("SMS")
+
+		for name in ("is_opted_out", "get_default_account", "authorize_account", "send_single"):
+			self.assertTrue(callable(getattr(sms, name, None)), name)
+
+
 class TestSendSmsAccountChecks(IntegrationTestCase):
 	"""send_sms authorizes the SMS account through the SMS channel Automation gets from its hook."""
 
@@ -244,19 +254,19 @@ class TestSendSmsAccountChecks(IntegrationTestCase):
 		doc = frappe._dict(doctype="ToDo", name="TODO-1", phone="+919900112200")
 		with _sms_channel(sms), patch.object(channels, "is_opted_out", return_value=False), patch.object(
 			channels, "resolve_phone", return_value="+919900112200"
-		), patch.object(channels, "render_sms", return_value={"to": "+919900112200", "message": "Hi"}), patch.object(
-			channels, "_require_channel_app"
-		) as sender:
-			sender.return_value.send_single.return_value = MagicMock(ok=True)
-			return channels.send_sms(automation, step, doc), sender
+		), patch.object(channels, "render_sms", return_value={"to": "+919900112200", "message": "Hi"}):
+			if sms is not None:
+				sms.send_single.return_value = MagicMock(ok=True)
+			return channels.send_sms(automation, step, doc)
 
 	def test_a_named_account_is_authorized_for_the_automation_owner(self):
 		sms = MagicMock()
 
-		self._send(sms, account="SMS-1")
+		self.assertTrue(self._send(sms, account="SMS-1"))
 
 		sms.authorize_account.assert_called_once_with("SMS-1", user="owner@example.com")
 		sms.get_default_account.assert_not_called()
+		sms.send_single.assert_called_once()
 
 	def test_without_a_named_account_the_default_is_authorized(self):
 		sms = MagicMock(get_default_account=MagicMock(return_value="SMS-DEFAULT"))
@@ -277,7 +287,39 @@ class TestSendSmsAccountChecks(IntegrationTestCase):
 		with self.assertRaises(frappe.PermissionError):
 			self._send(sms, account="SMS-1")
 
-	def test_without_the_sms_app_no_account_check_is_made(self):
-		_, sender = self._send(None, account="SMS-1")
+	def test_without_the_sms_app_the_send_fails_before_rendering_or_checking_opt_out(self):
+		automation = frappe._dict(name="AUTO-SMS", owner="owner@example.com", phone_field="phone", sms_account="SMS-1")
+		step = frappe._dict(step_id="s1", step_type="Send SMS", sms_message="Hi")
+		doc = frappe._dict(doctype="ToDo", name="TODO-1", phone="+919900112200")
 
-		sender.assert_called_once_with("SMS")
+		with _sms_channel(None), patch.object(channels, "render_sms") as render, patch.object(
+			channels, "is_opted_out"
+		) as opted_out:
+			with self.assertRaises(RuntimeError):
+				channels.send_sms(automation, step, doc)
+
+		render.assert_not_called()
+		opted_out.assert_not_called()
+
+
+class TestSaveWithoutSmsChannel(IntegrationTestCase):
+	"""Saving an automation that names an SMS Account must not skip the permission check when the channel is missing."""
+
+	def _doc(self, **values):
+		doc = frappe.new_doc("Messaging Automation")
+		doc.sms_account = values.get("sms_account")
+		return doc
+
+	def test_a_named_account_without_the_channel_needs_read_permission_on_sms_account(self):
+		with _sms_channel(None), patch("frappe.db.exists", return_value=True), patch(
+			"frappe.has_permission", return_value=False
+		), self.assertRaises(frappe.PermissionError):
+			self._doc(sms_account="SMS-1")._validate_access_permissions()
+
+	def test_a_permitted_user_saves(self):
+		with _sms_channel(None), patch("frappe.db.exists", return_value=True), patch("frappe.has_permission", return_value=True):
+			self._doc(sms_account="SMS-1")._validate_access_permissions()
+
+	def test_no_sms_account_anywhere_asks_nothing(self):
+		with _sms_channel(None), patch("frappe.has_permission", return_value=False):
+			self._doc()._validate_access_permissions()

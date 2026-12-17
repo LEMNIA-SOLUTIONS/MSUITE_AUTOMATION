@@ -248,7 +248,11 @@ class MessagingAutomation(Document):
 		from msuite_automation.msuite_automation.engine.channels import channel_app
 
 		sms = channel_app("SMS") if (accounts or has_unnamed_sms_step) else None
-		if sms:
+		if (accounts or has_unnamed_sms_step) and not sms and frappe.db.exists("DocType", "SMS Account"):
+			# The SMS channel is not registered but its accounts exist: do not skip the check, require plain read access.
+			if not frappe.has_permission("SMS Account", "read", user=frappe.session.user):
+				frappe.throw(_("You do not have permission to access this SMS Account."), frappe.PermissionError)
+		elif sms:
 			if has_unnamed_sms_step:
 				default_account = sms.get_default_account()
 				if default_account:
