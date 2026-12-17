@@ -14,6 +14,9 @@ PE = "msuite_core.services.plans.plan_enforcer"
 # This app's plan limits, read by msuite_core.services.plans.plan_enforcer.
 msuite_plan_gates = ["msuite_automation.msuite_automation.plan_gates.GATES"]
 
+# Email (and other channels) call this to wake paused automations waiting on a document: (doctype, [names]).
+msuite_automation_wait_wakers = ["msuite_automation.msuite_automation.engine.consent_waits.wake_document_waits"]
+
 # The Inbox tells this app when an Instagram consent reply changes.
 instagram_consent_changed_listeners = ["msuite_automation.msuite_automation.engine.consent_waits.wake_waits"]
 
