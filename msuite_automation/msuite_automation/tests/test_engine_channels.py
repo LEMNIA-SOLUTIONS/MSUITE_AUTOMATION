@@ -117,6 +117,52 @@ class TestChannels(unittest.TestCase):
 		self.assertEqual(kwargs["email_account"], "override@example.com")
 		self.assertEqual(kwargs["from_name"], "Sales")
 
+	@patch(f"{CH}._email_template_values")
+	@patch(f"{CH}.channel_app")
+	def test_send_email_resolves_variable_mappings(self, ch_app, tpl_values):
+		email_mod = MagicMock()
+		email_mod.is_suppressed.return_value = False
+		email_mod.send_email_message.return_value = "CM-EMAIL-2"
+		ch_app.return_value = email_mod
+		tpl_values.return_value = {
+			"subject": "Code {{ offer_code }}",
+			"response_html": "<p>City: {{ city }}</p>",
+			"response": "",
+			"email_account": "sales@example.com",
+			"from_name": "",
+			"unsubscribe_link": 1,
+		}
+		a = frappe._dict(
+			name="MA-1",
+			email_field="email_id",
+			variable_mappings=[
+				frappe._dict(step_id="e", reference_doctype="CRM Lead", variable_key="offer_code", source_field="name", static_fallback=""),
+				frappe._dict(step_id="e", reference_doctype="CRM Lead", variable_key="city", source_field="", static_fallback="Mumbai"),
+			],
+		)
+		step = frappe._dict(step_id="e", email_template="TPL-2", email_subject="", email_body="", attach_print=0)
+		doc = frappe._dict(doctype="CRM Lead", name="L-99", email_id="lead@example.com")
+		self.assertEqual(channels.send_email(a, step, doc), "CM-EMAIL-2")
+		kwargs = email_mod.send_email_message.call_args.kwargs
+		self.assertEqual(kwargs["subject"], "Code L-99")
+		self.assertEqual(kwargs["html_body"], "<p>City: Mumbai</p>")
+
+	@patch("msuite_campaigns.broadcast.hub.launch", return_value={"Email": {"queued": 1}})
+	@patch(f"{CH}.frappe.get_doc")
+	@patch(f"{CH}.is_opted_out", return_value=False)
+	def test_dispatch_email_bulk_immediate(self, _opted_out, mock_get_doc, mock_launch):
+		bc_doc = MagicMock()
+		bc_doc.name = "BC-EM-1"
+		mock_get_doc.return_value = bc_doc
+		a = frappe._dict(name="MA-1", title="Welcome Flow", email_account="acc@example.com", variable_mappings=[])
+		step = frappe._dict(step_id="e", email_template="TPL-1", bulk_schedule_type="Immediate", use_batched_enqueue=1)
+		doc = frappe._dict(doctype="CRM Lead", name="L1", first_name="Asha")
+		res = channels.dispatch_email_bulk(a, step, doc, "asha@example.com")
+		self.assertEqual(res["status"], "success")
+		self.assertEqual(res["broadcast"], "BC-EM-1")
+		mock_launch.assert_called_once()
+		self.assertEqual(mock_launch.call_args.args[0], "BC-EM-1")
+
 	def test_email_missing_recipient(self):
 		a = frappe._dict(name="MA-1", email_field=None)
 		self.assertFalse(channels.send_email(a, frappe._dict(step_id="e"), frappe._dict(doctype="ToDo", name="T1")))
