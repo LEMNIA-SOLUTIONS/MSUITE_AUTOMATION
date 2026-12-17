@@ -245,16 +245,17 @@ class MessagingAutomation(Document):
 			and not getattr(self, "sms_account", None)
 			for s in (self.steps or [])
 		)
-		if (accounts or has_unnamed_sms_step) and "msuite_sms" in frappe.get_installed_apps():
-			from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
+		from msuite_automation.msuite_automation.engine.channels import channel_app
 
+		sms = channel_app("SMS") if (accounts or has_unnamed_sms_step) else None
+		if sms:
 			if has_unnamed_sms_step:
-				default_account = get_default_account()
+				default_account = sms.get_default_account()
 				if default_account:
 					accounts.append(default_account)
 
 			for acc in dict.fromkeys(accounts):
-				authorize_account(acc, user=frappe.session.user)
+				sms.authorize_account(acc, user=frappe.session.user)
 
 	def _schedule_issues(self) -> list[str]:
 		"""A Schedule trigger without a condition enqueues a run for EVERY

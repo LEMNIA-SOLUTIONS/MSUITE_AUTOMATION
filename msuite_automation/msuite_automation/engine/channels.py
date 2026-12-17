@@ -60,27 +60,23 @@ def whatsapp_opted_out(phone: str) -> bool:
 
 
 def _sms_opted_out(phone: str) -> bool | None:
-	"""Check the canonical SMS opt-out registry when ``msuite_sms`` is installed.
+	"""Ask the SMS app's channel (registered in ``msuite_automation_steps``) for its canonical opt-out answer.
 
 	Args:
 		phone: Raw or formatted phone number string.
 
 	Returns:
-		bool | None: Result of ``msuite_sms.sms.services.consent.is_sms_opted_out``
-		when ``msuite_sms`` is installed, or ``None`` when ``msuite_sms`` is not
-		installed so the caller can fall back to local store checks.
+		bool | None: The SMS app's answer, or ``None`` when no SMS app is on the site so the caller
+		can fall back to local store checks.
 
 	Raises:
 		None.
 
 	Side effects:
-		Lazily imports ``msuite_sms.sms.services.consent`` and performs DB reads.
+		DB reads inside the SMS app.
 	"""
-	if "msuite_sms" not in (frappe.get_installed_apps() or []):
-		return None
-	from msuite_sms.sms.services.consent import is_sms_opted_out
-
-	return bool(is_sms_opted_out(phone))
+	sms = channel_app("SMS")
+	return None if sms is None else bool(sms.is_opted_out(phone))
 
 
 def whatsapp_has_consent(phone: str) -> bool:
@@ -119,9 +115,8 @@ _OPT_OUT_FIELD = {"WhatsApp": "unsubscribed_whatsapp", "SMS": "unsubscribed_sms"
 def is_opted_out(channel: str, address) -> bool:
 	"""Check whether ``address`` has opted out of ``channel``.
 
-	For ``SMS``, delegates to ``msuite_sms.sms.services.consent.is_sms_opted_out``
-	when ``msuite_sms`` is installed and falls back to local store checks when it
-	is not. Email and WhatsApp use their existing channel registries and stores.
+	For ``SMS``, delegates to the SMS app's channel when one is registered and falls
+	back to local store checks when none is. Email and WhatsApp use their existing channel registries and stores.
 
 	Args:
 		channel: Channel name (``"Email"``, ``"WhatsApp"``, or ``"SMS"``).
@@ -135,8 +130,7 @@ def is_opted_out(channel: str, address) -> bool:
 		KeyError: If ``channel`` is not a supported opt-out channel.
 
 	Side effects:
-		Database reads (and lazy import of ``msuite_sms.sms.services.consent`` for
-		``SMS`` when ``msuite_sms`` is installed).
+		Database reads (for ``SMS``, inside the SMS app when it is installed).
 	"""
 	if not address:
 		return False
@@ -671,12 +665,11 @@ def send_sms(automation, step, doc, vars: dict | None = None) -> bool:
 	auto_name = _get(automation, "name", "Automation")
 	owner = _get(automation, "owner")
 	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
-	if "msuite_sms" in frappe.get_installed_apps():
-		from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
-
-		account_name = account_name or get_default_account()
+	sms = channel_app("SMS")
+	if sms:
+		account_name = account_name or sms.get_default_account()
 		if account_name:
-			authorize_account(account_name, user=owner)
+			sms.authorize_account(account_name, user=owner)
 		elif not frappe.has_permission("SMS Account", "read", user=owner):
 			frappe.throw(
 				frappe._("You do not have permission to access this SMS Account."),
