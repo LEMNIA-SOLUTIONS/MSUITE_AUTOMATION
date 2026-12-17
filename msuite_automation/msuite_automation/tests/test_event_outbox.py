@@ -181,3 +181,227 @@ class TestRedeliverOutbox(OutboxBase):
 				executor.deliver_outbox(outbox)
 		self.assertEqual(queued, [name])
 		run.assert_called_once()
+
+
+class TestChannelMessageWebhookDelivery(unittest.TestCase):
+	"""End-to-end delivery deduplication for Channel Message inserts and status changes."""
+
+	TEST_URL = "https://hooks.example.com/cm"
+	TEST_TITLE_PREFIX = "ZZ-CM-DELIVERY"
+	STATUS_SEQUENCE = ("sent", "delivered", "read", "failed")
+
+	def setUp(self):
+		"""Patch HTTP post, public URL check, and background enqueue; track created records."""
+		frappe.set_user("Administrator")
+		self.automations: list[str] = []
+		self.messages: list[str] = []
+		self.outboxes: list[str] = []
+		self.send = patch("msuite_automation.msuite_automation.engine.webhook.request_capped", return_value=(200, {}, b"ok")).start()
+		patch(
+			"msuite_automation.msuite_automation.engine.webhook.validate_public_url",
+			return_value=("hooks.example.com", ["93.184.216.34"]),
+		).start()
+		self.enqueue = patch.object(executor, "enqueue_safely").start()
+		self.addCleanup(patch.stopall)
+
+	def tearDown(self):
+		"""Clean up committed test automations, runs, outbox rows, deliveries, and messages."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_automation.msuite_automation.engine import triggers
+
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		for ob in self.outboxes:
+			frappe.db.delete(OUTBOX, {"name": ob})
+		for name in self.automations:
+			frappe.db.delete(C.WEBHOOK_DELIVERY_DOCTYPE, {"automation": name})
+			for run in frappe.get_all(C.RUN_DOCTYPE, filters={"automation": name}, pluck="name"):
+				frappe.db.delete("Automation Run Path", {"parent": run})
+				frappe.db.delete(C.RUN_DOCTYPE, {"name": run})
+			if frappe.db.exists(C.DOCTYPE, name):
+				frappe.delete_doc(C.DOCTYPE, name, ignore_permissions=True, force=True)
+		for msg in self.messages:
+			if frappe.db.exists(C.CHANNEL_MESSAGE_DOCTYPE, msg):
+				frappe.delete_doc(C.CHANNEL_MESSAGE_DOCTYPE, msg, ignore_permissions=True, force=True)
+		triggers.clear_cache()
+		frappe.db.commit()
+
+	def _create_webhook_automation(self, trigger: dict) -> str:
+		"""Create and activate an automation with one trigger and one Send Webhook step."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_automation.msuite_automation.api import automations as api
+		from msuite_automation.msuite_automation.engine import triggers
+
+		payload = {
+			"title": f"{self.TEST_TITLE_PREFIX}-{frappe.generate_hash(length=6)}",
+			"disabled": 0,
+			"send_frequency": C.EVERY_TIME,
+			"triggers": [trigger],
+			"steps": [
+				{
+					"step_id": "s1",
+					"step_type": C.SEND_WEBHOOK,
+					"webhook_method": "POST",
+					"webhook_url": self.TEST_URL,
+					"webhook_body_mode": C.WEBHOOK_BODY_MODE_SNAPSHOT,
+				}
+			],
+			"edges": [{"source_id": trigger["trigger_id"], "source_handle": "", "target_id": "s1"}],
+		}
+		name = api.save_automation(payload)["name"]
+		self.automations.append(name)
+		triggers.clear_cache()
+		frappe.db.commit()
+		return name
+
+	def _outbox_names_for(self, automation_name: str) -> list[str]:
+		"""Return outbox names captured via enqueue_safely for the given automation."""
+		names = []
+		for call in self.enqueue.call_args_list:
+			ob = call.kwargs.get("outbox")
+			if not ob or ob in names:
+				continue
+			raw = frappe.db.get_value(OUTBOX, ob, "payload")
+			if raw and json.loads(raw).get("name") == automation_name:
+				names.append(ob)
+				if ob not in self.outboxes:
+					self.outboxes.append(ob)
+		return names
+
+	def _deliver_pending_for(self, automation_name: str) -> list[str]:
+		"""Deliver all captured outbox rows for ``automation_name`` and return their names."""
+		delivered = []
+		for ob in self._outbox_names_for(automation_name):
+			if frappe.db.exists(OUTBOX, ob):
+				executor.deliver_outbox(ob)
+				delivered.append(ob)
+		return delivered
+
+	def _insert_channel_message(self, **fields):
+		"""Insert a Channel Message test row with ignore_mandatory/ignore_links."""
+		from msuite_automation.msuite_automation import constants as C
+
+		doc = frappe.get_doc(
+			{
+				"doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+				"channel_type": "WhatsApp",
+				"direction": C.CHANNEL_MESSAGE_INSERT_DIRECTION,
+				"status": "received",
+				**fields,
+			}
+		)
+		doc.flags.ignore_mandatory = True
+		doc.insert(ignore_permissions=True, ignore_links=True)
+		self.messages.append(doc.name)
+		frappe.db.commit()
+		return doc
+
+	def test_same_inbound_message_twice_one_delivery(self):
+		"""Handling the same inbound Channel Message twice produces one Automation Webhook Delivery."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_automation.msuite_automation.engine import triggers
+
+		auto_name = self._create_webhook_automation(
+			{
+				"trigger_id": "t1",
+				"trigger_type": C.DOCUMENT_EVENT,
+				"reference_doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+				"doc_event": "After Insert",
+			}
+		)
+		cm = self._insert_channel_message(
+			direction=C.CHANNEL_MESSAGE_INSERT_DIRECTION,
+			status="received",
+			platform_message_id=f"wamid.in.{frappe.generate_hash(length=8)}",
+			text_content="hello twice",
+		)
+		first_batch = self._deliver_pending_for(auto_name)
+		self.assertEqual(len(first_batch), 1)
+
+		# Simulate duplicate trigger delivery / replay for the same inbound message
+		triggers.on_doc_event(cm, "after_insert")
+		frappe.db.commit()
+		self._deliver_pending_for(auto_name)
+		executor.run_automation(auto_name, "t1", C.CHANNEL_MESSAGE_DOCTYPE, cm.name)
+
+		deliveries = frappe.get_all(
+			C.WEBHOOK_DELIVERY_DOCTYPE,
+			filters={"automation": auto_name},
+			fields=["name", "state"],
+		)
+		self.assertEqual(len(deliveries), 1)
+		self.assertEqual(deliveries[0].state, C.WEBHOOK_STATE_SENT)
+		self.assertEqual(self.send.call_count, 1)
+
+	def test_each_status_value_delivers_once(self):
+		"""Each distinct status transition (sent, delivered, read, failed) delivers exactly once."""
+		from msuite_automation.msuite_automation import constants as C
+
+		auto_name = self._create_webhook_automation(
+			{
+				"trigger_id": "t1",
+				"trigger_type": C.FIELD_CHANGE,
+				"reference_doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+				"field": C.CHANNEL_MESSAGE_STATUS_FIELD,
+				"from_value": "",
+				"to_value": "",
+			}
+		)
+		cm = self._insert_channel_message(direction="Outbound", status="queued")
+		self.assertEqual(self._outbox_names_for(auto_name), [])
+
+		for status_val in self.STATUS_SEQUENCE:
+			cm.reload()
+			cm.status = status_val
+			cm.save(ignore_permissions=True)
+			frappe.db.commit()
+			self._deliver_pending_for(auto_name)
+			if status_val == "delivered":
+				# Duplicate run at same record version hits ledger; duplicate save with unchanged status fires nothing
+				executor.run_automation(auto_name, "t1", C.CHANNEL_MESSAGE_DOCTYPE, cm.name, value="delivered")
+				cm.reload()
+				cm.save(ignore_permissions=True)
+				frappe.db.commit()
+				self._deliver_pending_for(auto_name)
+
+		deliveries = frappe.get_all(
+			C.WEBHOOK_DELIVERY_DOCTYPE,
+			filters={"automation": auto_name},
+			fields=["name", "state"],
+		)
+		self.assertEqual(len(deliveries), len(self.STATUS_SEQUENCE))
+		self.assertTrue(all(d.state == C.WEBHOOK_STATE_SENT for d in deliveries))
+		self.assertEqual(self.send.call_count, len(self.STATUS_SEQUENCE))
+
+	def test_late_delivered_after_read_fires_nothing(self):
+		"""A late 'delivered' status webhook after 'read' leaves status unchanged and fires nothing."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_whatsapp.services.webhooks import inbound_webhook
+
+		auto_name = self._create_webhook_automation(
+			{
+				"trigger_id": "t1",
+				"trigger_type": C.FIELD_CHANGE,
+				"reference_doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+				"field": C.CHANNEL_MESSAGE_STATUS_FIELD,
+				"from_value": "",
+				"to_value": "",
+			}
+		)
+		wamid = f"wamid.late.{frappe.generate_hash(length=8)}"
+		cm = self._insert_channel_message(
+			direction="Outbound",
+			status="read",
+			platform_message_id=wamid,
+		)
+		self.assertEqual(self._outbox_names_for(auto_name), [])
+
+		inbound_webhook._ingest_whatsapp_statuses(
+			{"statuses": [{"id": wamid, "status": "delivered"}]}
+		)
+		frappe.db.commit()
+
+		self.assertEqual(frappe.db.get_value(C.CHANNEL_MESSAGE_DOCTYPE, cm.name, "status"), "read")
+		self.assertEqual(self._outbox_names_for(auto_name), [])
+		self.assertEqual(frappe.db.count(C.WEBHOOK_DELIVERY_DOCTYPE, {"automation": auto_name}), 0)
+		self.assertEqual(self.send.call_count, 0)

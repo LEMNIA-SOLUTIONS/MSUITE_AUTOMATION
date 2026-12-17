@@ -310,3 +310,77 @@ class TestAutomationRowAccess(IntegrationTestCase):
 			outcome = notify.send_notification(ctx, step)
 		self.assertEqual(outcome, "sent")
 		self.assertEqual(spy_snapshot.call_count, 1)
+
+
+class TestChannelMessageRowAccess(IntegrationTestCase):
+	"""Verify Channel Message automation runs skip when the automation owner lacks read access."""
+
+	def tearDown(self):
+		"""Roll back transaction changes and restore Administrator user."""
+		frappe.db.rollback()
+		frappe.set_user("Administrator")
+		super().tearDown()
+
+	def test_channel_message_run_skipped_when_owner_cannot_read(self):
+		"""Owner lacking Channel Message read permission gets a Skipped run (owner_cannot_read_target)."""
+		from msuite_automation.msuite_automation import constants as C
+		from msuite_automation.msuite_automation.engine import webhook as W
+
+		restricted_owner = _make_user("auto-cm-no-read@example.com", [WA_MANAGER])
+		auto_name = api.save_automation(
+			{
+				"title": "CM Access Denied Auto",
+				"disabled": 0,
+				"send_frequency": C.EVERY_TIME,
+				"triggers": [
+					{
+						"trigger_id": "t1",
+						"trigger_type": C.DOCUMENT_EVENT,
+						"reference_doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+						"doc_event": "After Insert",
+					}
+				],
+				"steps": [
+					{
+						"step_id": "s1",
+						"step_type": C.SEND_WEBHOOK,
+						"webhook_method": "POST",
+						"webhook_url": "https://hooks.example.com/cm-access",
+						"webhook_body_mode": C.WEBHOOK_BODY_MODE_SNAPSHOT,
+					}
+				],
+				"edges": [{"source_id": "t1", "source_handle": "", "target_id": "s1"}],
+			}
+		)["name"]
+		frappe.db.set_value(C.DOCTYPE, auto_name, "owner", restricted_owner, update_modified=False)
+
+		cm = frappe.get_doc(
+			{
+				"doctype": C.CHANNEL_MESSAGE_DOCTYPE,
+				"channel_type": "WhatsApp",
+				"direction": C.CHANNEL_MESSAGE_INSERT_DIRECTION,
+				"status": "received",
+				"text_content": "Secret message",
+			}
+		)
+		cm.flags.ignore_mandatory = True
+		cm.flags.suppress_side_effects = True
+		cm.insert(ignore_permissions=True, ignore_links=True)
+
+		with (
+			patch.object(W, "request_capped") as mock_post,
+			patch.object(W, "validate_public_url", return_value=("hooks.example.com", ["93.184.216.34"])),
+		):
+			run_name = executor.run_automation(
+				name=auto_name,
+				trigger_id="t1",
+				doctype=C.CHANNEL_MESSAGE_DOCTYPE,
+				docname=cm.name,
+				skip_checks=True,
+			)
+
+		self.assertTrue(run_name)
+		self.assertEqual(frappe.db.get_value(C.RUN_DOCTYPE, run_name, "status"), C.RUN_STATUS_SKIPPED)
+		run_log = frappe.db.get_value(C.RUN_DOCTYPE, run_name, "log") or ""
+		self.assertIn("owner_cannot_read_target", run_log)
+		mock_post.assert_not_called()

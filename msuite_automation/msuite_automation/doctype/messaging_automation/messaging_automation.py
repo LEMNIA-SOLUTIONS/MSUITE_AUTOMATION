@@ -125,6 +125,9 @@ class MessagingAutomation(Document):
 		"""Validate trigger configuration, graph structure, target permissions, and SMS accounts."""
 		self._ensure_ids()
 		self._validate_triggers()
+		from msuite_automation.msuite_automation.api.automations import _reject_send_steps_for_status_triggers
+
+		_reject_send_steps_for_status_triggers(self)
 		self._validate_access_permissions()
 		errors = validate_graph(self.triggers, self.steps, self.edges)
 		if errors:
@@ -242,16 +245,21 @@ class MessagingAutomation(Document):
 			and not getattr(self, "sms_account", None)
 			for s in (self.steps or [])
 		)
-		if (accounts or has_unnamed_sms_step) and "msuite_sms" in frappe.get_installed_apps():
-			from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
+		from msuite_automation.msuite_automation.engine.channels import channel_app
 
+		sms = channel_app("SMS") if (accounts or has_unnamed_sms_step) else None
+		if (accounts or has_unnamed_sms_step) and not sms and frappe.db.exists("DocType", "SMS Account"):
+			# The SMS channel is not registered but its accounts exist: do not skip the check, require plain read access.
+			if not frappe.has_permission("SMS Account", "read", user=frappe.session.user):
+				frappe.throw(_("You do not have permission to access this SMS Account."), frappe.PermissionError)
+		elif sms:
 			if has_unnamed_sms_step:
-				default_account = get_default_account()
+				default_account = sms.get_default_account()
 				if default_account:
 					accounts.append(default_account)
 
 			for acc in dict.fromkeys(accounts):
-				authorize_account(acc, user=frappe.session.user)
+				sms.authorize_account(acc, user=frappe.session.user)
 
 	def _schedule_issues(self) -> list[str]:
 		"""A Schedule trigger without a condition enqueues a run for EVERY
