@@ -60,27 +60,23 @@ def whatsapp_opted_out(phone: str) -> bool:
 
 
 def _sms_opted_out(phone: str) -> bool | None:
-	"""Check the canonical SMS opt-out registry when ``msuite_sms`` is installed.
+	"""Ask the SMS app's channel (registered in ``msuite_automation_steps``) for its canonical opt-out answer.
 
 	Args:
 		phone: Raw or formatted phone number string.
 
 	Returns:
-		bool | None: Result of ``msuite_sms.sms.services.consent.is_sms_opted_out``
-		when ``msuite_sms`` is installed, or ``None`` when ``msuite_sms`` is not
-		installed so the caller can fall back to local store checks.
+		bool | None: The SMS app's answer, or ``None`` when no SMS app is on the site so the caller
+		can fall back to local store checks.
 
 	Raises:
 		None.
 
 	Side effects:
-		Lazily imports ``msuite_sms.sms.services.consent`` and performs DB reads.
+		DB reads inside the SMS app.
 	"""
-	if "msuite_sms" not in (frappe.get_installed_apps() or []):
-		return None
-	from msuite_sms.sms.services.consent import is_sms_opted_out
-
-	return bool(is_sms_opted_out(phone))
+	sms = channel_app("SMS")
+	return None if sms is None else bool(sms.is_opted_out(phone))
 
 
 def whatsapp_has_consent(phone: str) -> bool:
@@ -119,9 +115,8 @@ _OPT_OUT_FIELD = {"WhatsApp": "unsubscribed_whatsapp", "SMS": "unsubscribed_sms"
 def is_opted_out(channel: str, address) -> bool:
 	"""Check whether ``address`` has opted out of ``channel``.
 
-	For ``SMS``, delegates to ``msuite_sms.sms.services.consent.is_sms_opted_out``
-	when ``msuite_sms`` is installed and falls back to local store checks when it
-	is not. Email and WhatsApp use their existing channel registries and stores.
+	For ``SMS``, delegates to the SMS app's channel when one is registered and falls
+	back to local store checks when none is. Email and WhatsApp use their existing channel registries and stores.
 
 	Args:
 		channel: Channel name (``"Email"``, ``"WhatsApp"``, or ``"SMS"``).
@@ -135,8 +130,7 @@ def is_opted_out(channel: str, address) -> bool:
 		KeyError: If ``channel`` is not a supported opt-out channel.
 
 	Side effects:
-		Database reads (and lazy import of ``msuite_sms.sms.services.consent`` for
-		``SMS`` when ``msuite_sms`` is installed).
+		Database reads (for ``SMS``, inside the SMS app when it is installed).
 	"""
 	if not address:
 		return False
@@ -550,6 +544,14 @@ def render_email(automation, step, doc, vars: dict | None = None) -> dict | None
 		return None
 	tpl = _email_template_values(_get(step, "email_template"))
 	context = _render_context(snapshot, snapshot, vars=_doc_automation_vars(doc, vars))
+	for m in _mappings_for(automation, _get(step, "step_id")):
+		key = (m.get("variable_key") or "").strip()
+		if not key:
+			continue
+		val = field_value(snapshot, m.get("source_field")) if m.get("source_field") else ""
+		if val in (None, ""):
+			val = m.get("static_fallback") or ""
+		context[key] = "" if val is None else val
 	recipient_name = (
 		snapshot.get("lead_name")
 		or snapshot.get("first_name")
@@ -631,6 +633,168 @@ def send_email(automation, step, doc, vars: dict | None = None) -> str | bool:
 	return True
 
 
+def _email_bulk_variables(automation, step, doc) -> dict[str, dict[str, str]]:
+	"""Build Broadcast Channel template_variables mapping from Automation Variable Mappings."""
+	doc_data = _doc_data(doc)
+	out: dict[str, dict[str, str]] = {}
+	for m in _mappings_for(automation, _get(step, "step_id")):
+		key = (m.get("variable_key") or "").strip()
+		if not key:
+			continue
+		if m.get("source_field"):
+			out[key] = {"type": "field", "value": m["source_field"]}
+		elif m.get("static_fallback") not in (None, ""):
+			out[key] = {"type": "static", "value": str(m["static_fallback"])}
+	return out
+
+
+def _add_email_to_recipient_list(list_name: str, email: str, doc) -> None:
+	"""Create or update Recipient List with an email contact row (idempotent)."""
+	clean_email = (email or "").strip().lower()
+	if not clean_email:
+		return
+	if frappe.db.exists("Recipient List", list_name):
+		list_doc = frappe.get_doc("Recipient List", list_name)
+	else:
+		list_doc = frappe.get_doc({"doctype": "Recipient List", "list_name": list_name, "source": "Manual"})
+		list_doc.insert(ignore_permissions=True, ignore_links=True)
+
+	already = any((c.email or "").strip().lower() == clean_email for c in (list_doc.contacts or [])) or bool(
+		frappe.db.exists(
+			"Recipient Contact",
+			{"parent": list_name, "parenttype": "Recipient List", "email": clean_email},
+		)
+	)
+	if not already:
+		list_doc.add_contacts(
+			[
+				{
+					"email": clean_email,
+					"recipient_name": _lead_display_name(doc),
+					"source_doctype": _doc_data(doc).get("doctype"),
+					"source_name": _doc_data(doc).get("name"),
+					"custom_data": json.dumps(_lead_recipient_data(doc)),
+				}
+			]
+		)
+
+
+def dispatch_email_bulk(automation, step, doc, email: str) -> dict:
+	"""Dispatch an Automation Send Email step through the unified Broadcast system."""
+	clean_email = (email or "").strip().lower()
+	if not clean_email or "@" not in clean_email:
+		return {"status": "skipped", "reason": "invalid_email"}
+	if is_opted_out("Email", clean_email):
+		return {"status": "skipped", "reason": "opted_out"}
+
+	auto_name = _get(automation, "name")
+	auto_title = _get(automation, "title")
+	rule_name = auto_title or auto_name
+	trigger_label = _get(automation, "_trigger_label", "Status") or "Status"
+	email_account = _get(step, "email_account") or _get(automation, "email_account")
+	template_name = _get(step, "email_template")
+	recipient_list_name = _get(step, "recipient_list")
+	target_bc = _get(step, "target_broadcast") or _get(step, "target_bulk_message")
+	campaign = _get(step, "bulk_campaign")
+	schedule_type = _get(step, "bulk_schedule_type") or "Immediate"
+	scheduled_time = _get(step, "bulk_scheduled_time")
+	delay_mins = cint(_get(step, "bulk_delay_minutes", 0))
+	use_batched = cint(_get(step, "use_batched_enqueue", 1))
+	tpl_vars = _email_bulk_variables(automation, step, doc)
+	display_name = _lead_display_name(doc, fallback_to_name=True)
+
+	if target_bc and frappe.db.exists("Broadcast", target_bc):
+		target_doc = frappe.get_doc("Broadcast", target_bc)
+		if target_doc.status != "Draft":
+			return {"status": "skipped", "reason": "target_broadcast_not_open"}
+		target_list = target_doc.recipient_list or recipient_list_name or f"{rule_name} Email List"
+		_add_email_to_recipient_list(target_list, clean_email, doc)
+		rec_count = frappe.db.count("Recipient Contact", {"parent": target_list, "parenttype": "Recipient List"}) or 1
+		for ch in (target_doc.channels or []):
+			if ch.channel == "Email":
+				frappe.db.set_value(
+					"Broadcast Channel",
+					ch.name,
+					{"recipient_count": rec_count, "is_lead_automation_broadcast": 1, "lead_automation_rule": auto_name},
+				)
+		frappe.db.set_value("Broadcast", target_doc.name, "total_recipients", rec_count)
+		return {"status": "success", "broadcast": target_doc.name, "bulk_message": target_doc.name, "mode": "target_attached"}
+
+	from msuite_campaigns.broadcast import hub
+
+	if schedule_type == "Immediate":
+		broadcast_doc = frappe.get_doc(
+			{
+				"doctype": "Broadcast",
+				"title": f"{rule_name} - {trigger_label} Email Broadcast",
+				"campaign": campaign or None,
+				"recipient_source": "Individual",
+				"status": "Draft",
+				"total_recipients": 1,
+				"channels": [
+					{
+						"doctype": "Broadcast Channel",
+						"channel": "Email",
+						"email_account": email_account or None,
+						"email_template": template_name,
+						"subject_override": _get(step, "email_subject") or None,
+						"status": "Draft",
+						"use_batched_enqueue": use_batched,
+						"recipient_count": 1,
+						"is_lead_automation_broadcast": 1,
+						"lead_automation_rule": auto_name,
+						"template_variables": json.dumps(tpl_vars) if tpl_vars else "{}",
+					}
+				],
+			}
+		)
+		broadcast_doc.insert(ignore_permissions=True, ignore_links=True)
+		individual_rows = [{"address": clean_email, "recipient_name": display_name or "", "recipient_data": json.dumps(_lead_recipient_data(doc))}]
+		launch_res = hub.launch(broadcast_doc.name, individual_rows=individual_rows)
+		em_res = (launch_res or {}).get("Email", {})
+		if em_res.get("error"):
+			return {"status": "failed", "reason": f"launch_error: {em_res['error']}", "broadcast": broadcast_doc.name}
+		return {"status": "success", "broadcast": broadcast_doc.name, "bulk_message": broadcast_doc.name, "mode": "created"}
+
+	target_list = recipient_list_name or f"{rule_name} Email List"
+	_add_email_to_recipient_list(target_list, clean_email, doc)
+	rec_count = frappe.db.count("Recipient Contact", {"parent": target_list, "parenttype": "Recipient List"}) or 1
+	sched_dt = scheduled_time if schedule_type == "Scheduled Time" and scheduled_time else (
+		frappe.utils.add_to_date(frappe.utils.now_datetime(), minutes=delay_mins or 5)
+	)
+	broadcast_doc = frappe.get_doc(
+		{
+			"doctype": "Broadcast",
+			"title": f"{rule_name} - {trigger_label} Email Broadcast",
+			"campaign": campaign or None,
+			"recipient_source": "Recipient List",
+			"recipient_list": target_list,
+			"schedule_type": "Scheduled",
+			"scheduled_time": sched_dt,
+			"status": "Draft",
+			"total_recipients": rec_count,
+			"channels": [
+				{
+					"doctype": "Broadcast Channel",
+					"channel": "Email",
+					"email_account": email_account or None,
+					"email_template": template_name,
+					"subject_override": _get(step, "email_subject") or None,
+					"status": "Draft",
+					"use_batched_enqueue": use_batched,
+					"recipient_count": rec_count,
+					"is_lead_automation_broadcast": 1,
+					"lead_automation_rule": auto_name,
+					"template_variables": json.dumps(tpl_vars) if tpl_vars else "{}",
+				}
+			],
+		}
+	)
+	broadcast_doc.insert(ignore_permissions=True, ignore_links=True)
+	hub.launch(broadcast_doc.name)
+	return {"status": "success", "broadcast": broadcast_doc.name, "bulk_message": broadcast_doc.name, "mode": "scheduled"}
+
+
 def render_sms(automation, step, doc, vars: dict | None = None) -> dict | None:
 	"""Render SMS recipient and body using a permlevel-redacted document snapshot.
 
@@ -671,17 +835,16 @@ def send_sms(automation, step, doc, vars: dict | None = None) -> bool:
 	auto_name = _get(automation, "name", "Automation")
 	owner = _get(automation, "owner")
 	account_name = _get(step, "sms_account") or _get(automation, "sms_account")
-	if "msuite_sms" in frappe.get_installed_apps():
-		from msuite_sms.sms.doctype.sms_account.sms_account import authorize_account, get_default_account
-
-		account_name = account_name or get_default_account()
-		if account_name:
-			authorize_account(account_name, user=owner)
-		elif not frappe.has_permission("SMS Account", "read", user=owner):
-			frappe.throw(
-				frappe._("You do not have permission to access this SMS Account."),
-				frappe.PermissionError,
-			)
+	# Without the SMS app there is nothing to send with: fail now, before rendering or checking opt-outs.
+	sms = _require_channel_app("SMS")
+	account_name = account_name or sms.get_default_account()
+	if account_name:
+		sms.authorize_account(account_name, user=owner)
+	elif not frappe.has_permission("SMS Account", "read", user=owner):
+		frappe.throw(
+			frappe._("You do not have permission to access this SMS Account."),
+			frappe.PermissionError,
+		)
 
 	msg = render_sms(automation, step, doc, vars=vars)
 	if not msg:

@@ -296,6 +296,60 @@ Example `Social Mention` automation JSON for `save_automation`:
 }
 ```
 
+#### Forward messages, status and notices to a URL
+
+A client sends messages, delivery status and notices to a URL of their own with a `Send Webhook` step. There is no site-wide callback setting: every automation has its own URL and signing secret. This replaces the former `Unified Send Settings` callbacks.
+
+| What to forward | Trigger | Notes |
+|---|---|---|
+| Every incoming message | `Document Event`, `Channel Message`, `After Insert` | Fires for `Inbound` rows only. WhatsApp, SMS, Email and social rows all match; add an *Only if* rule on `channel_type` or `inbox` to narrow it. |
+| Every delivery status change | `Field Change`, `Channel Message`, field `status`, empty `to_value` | Fires once per new status value (`sent`, `delivered`, `read`, `failed`). Add an *Only if* rule `reference_doctype = Outbound Send Request` to follow only messages sent through the unified send API. A late `delivered` after `read` does not change the stored status, so it starts nothing. |
+| A customer's WhatsApp ID changed | `Document Event`, `Channel Notice`, `After Insert` | One row per notice, with `kind`, `inbox`, `previous_whatsapp_id`, `whatsapp_id`, `phone`, `notice_timestamp`. |
+
+Example for the status feed. `webhook_body` uses the same field names the old callback sent:
+
+```json
+{
+  "title": "Forward message status",
+  "disabled": 0,
+  "send_frequency": "Every time",
+  "triggers": [
+    {"trigger_id": "t1", "trigger_type": "Field Change", "reference_doctype": "Channel Message", "field": "status"}
+  ],
+  "steps": [
+    {
+      "step_id": "s1",
+      "step_type": "Send Webhook",
+      "webhook_method": "POST",
+      "webhook_url": "https://hooks.example.com/message-status",
+      "webhook_body_mode": "Custom JSON",
+      "webhook_body": "{\"event\": \"status\", \"message\": \"{{ doc.name }}\", \"wamid\": \"{{ doc.platform_message_id }}\", \"status\": \"{{ doc.status }}\", \"error\": \"{{ doc.status_error }}\"}",
+      "webhook_signing_secret": "replace-with-secret"
+    }
+  ],
+  "edges": [{"source_id": "t1", "source_handle": "", "target_id": "s1"}]
+}
+```
+
+For an incoming message use trigger `{"trigger_type": "Document Event", "reference_doctype": "Channel Message", "doc_event": "After Insert"}` and a body with `doc.name`, `doc.channel_type`, `doc.inbox`, `doc.text_content`, `doc.sender_phone`, `doc.sender_name` and `doc.platform_message_id`. With `Record snapshot` the whole row is sent, except `platform_payload` and `bot_meta`, which hold raw provider data and are never in the default snapshot. `Custom JSON` can read any field the automation owner may read.
+
+**Rules the backend enforces (also without the frontend):**
+- Rows imported by a history sync (`suppress_side_effects`) never start an automation.
+- Our own sends never start an *After Insert* automation: outbound rows are ignored on insert. Status updates of outbound rows are allowed.
+- An automation with a `Channel Message` status trigger (a `Field Change` trigger, or a `Document Event` other than `After Insert`) may not contain a send step (`Send WhatsApp`, `Send SMS`, `Send Email`, IG reply or consent card). `save_automation` and the DocType both refuse it, because a send would create more statuses and loop. An incoming-message automation may send, for example an auto-reply.
+- One delivery per message and per status value: a redelivered Meta webhook does not send again (`Automation Webhook Delivery` ledger).
+- The automation owner must be able to read `Channel Message` or `Channel Notice`; otherwise the run is `Skipped` (`owner_cannot_read_target`).
+
+**Differences from the former callbacks (breaking):**
+
+| Former callback | Automation webhook |
+|---|---|
+| One global URL and secret | One URL and secret per automation |
+| `X-Frappe-Webhook-Signature`, base64 HMAC of the body | `X-MSuite-Signature`, hex HMAC of `<X-MSuite-Timestamp>.<body>` |
+| Fixed payload | `Record snapshot` or `Custom JSON` |
+| Any non-2xx retried up to 8 times | Retries only for connect errors, `429` and `503` (60 s, 300 s, 1800 s). Other `5xx` and timeouts are *ambiguous* and are not resent unless `webhook_retry_ambiguous` is on |
+| Needed only `msuite_inbox` | Needs `msuite_automation` (which requires `msuite_inbox`). Without it, Frappe's own `Webhook` DocType on `Channel Message` still works |
+
 ### Broadcast Integration
 
 `msuite_automation` integrates with unified Broadcasts and Recipient Lists for workflow step execution.
