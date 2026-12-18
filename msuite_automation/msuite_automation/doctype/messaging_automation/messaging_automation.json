@@ -36,6 +36,7 @@
   "notes",
   "settings_tab",
   "whatsapp_account",
+  "email_account",
   "sms_account",
   "send_frequency",
   "skip_return_documents"
@@ -230,6 +231,12 @@
    "fieldtype": "Link",
    "label": "WhatsApp Account",
    "options": "WhatsApp Account"
+  },
+  {
+   "fieldname": "email_account",
+   "fieldtype": "Link",
+   "label": "Email Account",
+   "options": "Email Account"
   },
   {
    "fieldname": "sms_account",

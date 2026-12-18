@@ -235,6 +235,23 @@ DEAL_PRIMARY_CONTACT_MOBILE = "primary_contact_mobile"
 DEAL_CONTACTS_CHILD_DOCTYPE = "CRM Contacts"
 CONTACT_DOCTYPE = "Contact"
 FIELD_MOBILE_NO = "mobile_no"
+CHANNEL_MESSAGE_DOCTYPE = "Channel Message"
+CHANNEL_MESSAGE_INSERT_DIRECTION = "Inbound"
+CHANNEL_MESSAGE_STATUS_FIELD = "status"
+CHANNEL_MESSAGE_SEND_SAFE_DOC_EVENT = "After Insert"  # the only Channel Message event our own sends never fire
+STATUS_TRIGGER_FORBIDDEN_SEND_STEPS = (
+	SEND_WHATSAPP,
+	SEND_SMS,
+	SEND_EMAIL,
+	SEND_IG_PUBLIC_REPLY,
+	SEND_IG_CONSENT_TEMPLATE,
+)
+STATUS_TRIGGER_SEND_STEP_ERROR = (
+	"A Channel Message automation that runs on updates, saves or field changes cannot contain send steps "
+	"(Send WhatsApp, Send SMS, Send Email, Send IG Public Reply, or Send IG Consent Template), because "
+	"every send updates a Channel Message and would start it again. "
+	"Use Send Webhook or Send Notification, or start the automation on After Insert."
+)
 MESSAGE_STATUS_FAILED = "failed"  # Channel Message status, compared lower-case
 DELIVERY_FAILED_DEFAULT_ERROR = "Message delivery failed"
 RETRY_MENTION_PENDING = "mention resolution pending"
@@ -349,6 +366,10 @@ WEBHOOK_REASON_DUPLICATE = "duplicate"
 WEBHOOK_REASON_IN_FLIGHT = "in flight"
 WEBHOOK_REASON_UNKNOWN = "delivery unknown"
 WEBHOOK_SNAPSHOT_EXCLUDED_FIELDS = ("raw_payload",)  # provider data never sent in the default record snapshot
+CHANNEL_MESSAGE_SNAPSHOT_EXCLUDED_FIELDS = ("platform_payload", "bot_meta")
+WEBHOOK_SNAPSHOT_EXCLUDED_BY_DOCTYPE = {
+	CHANNEL_MESSAGE_DOCTYPE: CHANNEL_MESSAGE_SNAPSHOT_EXCLUDED_FIELDS,
+}
 WEBHOOK_KEY_SEPARATOR = "\x1f"  # ASCII unit separator: cannot appear in a DocType, name or step id
 WEBHOOK_INBOUND_MAX_BYTES = 1048576
 WEBHOOK_INBOUND_MAX_BATCH = 100

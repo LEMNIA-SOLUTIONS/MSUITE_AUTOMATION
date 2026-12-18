@@ -11,19 +11,22 @@ from frappe.utils import add_to_date, nowdate
 TRIGGER_EVENT_MAP = {**EVENT_MAP, "on_trash": "On Trash"}
 
 from msuite_automation.msuite_automation.constants import (
-	AUTOMATION_WRITE_FLAG, DATE_BASED, DOCTYPE, DOCUMENT_EVENT, FIELD_CHANGE, QUEUE_SHORT, SCHEDULE,
-	WEBHOOK_DELIVERY_DOCTYPE, WEBHOOK_EVENT_DOCTYPE,
+	AUTOMATION_WRITE_FLAG, CHANNEL_MESSAGE_DOCTYPE, CHANNEL_MESSAGE_INSERT_DIRECTION, DATE_BASED, DOCTYPE,
+	DOCUMENT_EVENT, FIELD_CHANGE, QUEUE_SHORT, SCHEDULE, WEBHOOK_DELIVERY_DOCTYPE, WEBHOOK_EVENT_DOCTYPE,
 )
 from msuite_automation.msuite_automation.engine.filters import _get, normalize
 
 CACHE_KEY = "messaging_automation_trigger_map"
 WATCH_CACHE_KEY = "messaging_automation_watch_map"
 SKIP_DOCTYPES = {"DocType", "DocField", "DocPerm", "Custom Field", "Property Setter", "Module Def", DOCTYPE,
-	"Automation Run", "Messaging Automation Run", WEBHOOK_EVENT_DOCTYPE, WEBHOOK_DELIVERY_DOCTYPE, "Error Log", "Scheduled Job Log", "Version", "Comment", "Channel Message"}
-# Channel Message never fires trigger automations (our own sends create them), but a Wait-for-Event may be waiting on a reply.
-WATCH_SKIP_DOCTYPES = SKIP_DOCTYPES - {"Channel Message"}
+	"Automation Run", "Messaging Automation Run", WEBHOOK_EVENT_DOCTYPE, WEBHOOK_DELIVERY_DOCTYPE, "Error Log", "Scheduled Job Log", "Version", "Comment"}
+# Wait-for-Event watches every non-internal DocType; Channel Message trigger eligibility is enforced per-event in _is_trigger_eligible.
+WATCH_SKIP_DOCTYPES = SKIP_DOCTYPES
 FIELD_EVENTS = {"after_insert", "on_update", "on_update_after_submit", "on_cancel"}
 WATCH_METHODS = {"after_insert", "on_update", "on_update_after_submit"}
+INSERT_METHODS = ("before_insert", "after_insert")
+SUPPRESS_SIDE_EFFECTS_FLAG = "suppress_side_effects"
+IN_INSERT_FLAG = "in_insert"
 ALIASES = {"lr_no": "awb_number", "awb_number": "lr_no"}
 ANY_CHANGE = "Assigned / Changed"  # legacy target value that may still arrive via old caches
 CHECK_EVENT_WAITS_PATH = "msuite_automation.msuite_automation.engine.executor.check_event_waits"
@@ -147,6 +150,41 @@ def _enqueue_field_hits(doctype, docname, entry, diff):
 		enqueue_run(name=name, trigger_id=tid, doctype=doctype, docname=docname, value=str(new), discriminator=disc)
 
 
+def _is_trigger_eligible(doc, method: str) -> bool:
+	"""Decide whether a document event on ``doc`` is eligible to fire trigger automations.
+
+	For ``Channel Message`` rows, suppressed rows (``flags.suppress_side_effects``)
+	never fire any triggers, and insert events only fire for ``Inbound`` rows;
+	updates and field changes (such as delivery status updates) are eligible for
+	any direction. All other DocTypes are always eligible.
+
+	Parameters:
+		doc: Document instance (or dict-like object) whose event is running.
+		method (str): Frappe doc_events hook method name (e.g. ``after_insert``, ``on_update``).
+
+	Returns:
+		bool: ``True`` if triggers may run for this document and event, ``False`` otherwise.
+
+	Raises:
+		None.
+
+	Side Effects:
+		None.
+	"""
+	if getattr(doc, "doctype", None) != CHANNEL_MESSAGE_DOCTYPE:
+		return True
+	flags = getattr(doc, "flags", None) or {}
+	if _get(flags, SUPPRESS_SIDE_EFFECTS_FLAG):
+		return False
+	if method == "before_insert":
+		return False  # the row has no name yet, so a run could not be linked or de-duplicated: use After Insert
+	# Frappe sets flags.in_insert for every event of an insert except after_insert (which has its own entry).
+	is_insert = method in INSERT_METHODS or bool(_get(flags, IN_INSERT_FLAG))
+	if is_insert:
+		return _get(doc, "direction") == CHANNEL_MESSAGE_INSERT_DIRECTION
+	return True
+
+
 def on_doc_event(doc, method: str) -> None:
 	"""The "*" doc_events hook. Cheap exit when the doctype has no automations."""
 	if frappe.flags.in_install or frappe.flags.in_migrate or frappe.flags.in_uninstall:
@@ -158,7 +196,7 @@ def on_doc_event(doc, method: str) -> None:
 		flags = getattr(doc, "flags", None) or {}
 		if _get(flags, AUTOMATION_WRITE_FLAG):
 			return  # saved by an Update Field step: never start automations from our own write
-		if method in WATCH_METHODS and not (method == "on_update" and _get(flags, "in_insert")) and doctype in get_watch_map():
+		if method in WATCH_METHODS and not (method == "on_update" and _get(flags, IN_INSERT_FLAG)) and doctype in get_watch_map():
 			docname = getattr(doc, "name", None)
 			if docname:
 				from msuite_automation.msuite_automation.engine.executor import enqueue_safely
@@ -169,6 +207,8 @@ def on_doc_event(doc, method: str) -> None:
 					doctype=doctype, name=docname)
 
 		if doctype in SKIP_DOCTYPES:
+			return
+		if not _is_trigger_eligible(doc, method):
 			return
 		entry = get_map().get(doctype)
 		if not entry:
@@ -187,7 +227,9 @@ def on_doc_event(doc, method: str) -> None:
 			else:
 				enqueue_run(name=name, trigger_id=tid, doctype=doctype, docname=doc.name)
 
-		if entry["fields"] and method in FIELD_EVENTS:
+		# A Channel Message is born with its status, so its first save is not a status change.
+		is_message_birth = doctype == CHANNEL_MESSAGE_DOCTYPE and method == "after_insert"
+		if entry["fields"] and method in FIELD_EVENTS and not is_message_birth:
 			if method == "on_update" and _get(flags, "in_insert"):
 				return  # after_insert already evaluated this save
 			fields = {r[2] for r in entry["fields"]}

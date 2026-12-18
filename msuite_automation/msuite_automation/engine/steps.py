@@ -571,6 +571,16 @@ def execute(ctx, step) -> StepOutcome:
 			return step_sent() if res.get("status") == "success" else step_error(res.get("reason"))
 		return _send(ctx, step, "wa", lambda: channels.send_whatsapp(a, step, doc, phone=ctx.get("phone")))
 	if step.step_type == SEND_EMAIL:
+		if step.delivery_mode == "Bulk campaign":
+			email = channels.resolve_email(a, doc)
+			if not email:
+				return RESULT_SKIPPED_NO_RECIPIENT
+			res = channels.dispatch_email_bulk(a, step, doc, email)
+			if res.get("status") == "success":
+				return step_sent()
+			if res.get("status") == "skipped":
+				return step_skipped(res.get("reason"))
+			return step_error(res.get("reason"))
 		return _send(ctx, step, "email", lambda: channels.send_email(a, step, doc, vars=ctx.get("vars")))
 	if step.step_type == SEND_SMS:
 		return _send(ctx, step, "sms", lambda: channels.send_sms(a, step, doc, vars=ctx.get("vars")))
