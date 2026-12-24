@@ -194,16 +194,16 @@ class TestBroadcastPath(unittest.TestCase):
 		self.assertEqual(ch_row.recipient_count, 1)
 		self.assertIn(ch_row.status, ("Queued", "In Progress"))
 
-		# Verify exactly one Broadcast Recipient exists in DB
-		rec_count = frappe.db.count("Broadcast Recipient", {"broadcast": bc_name})
+		# Verify exactly one Channel Message exists in DB
+		rec_count = frappe.db.count("Channel Message", {"broadcast": bc_name})
 		self.assertEqual(rec_count, 1)
 		rec_row = frappe.db.get_value(
-			"Broadcast Recipient",
+			"Channel Message",
 			{"broadcast": bc_name},
-			["address", "recipient_name"],
+			["recipient_address", "recipient_name"],
 			as_dict=True,
 		)
-		self.assertEqual(rec_row.address, "+919876543210")
+		self.assertEqual(rec_row.recipient_address, "+919876543210")
 		self.assertEqual(rec_row.recipient_name, "John Doe")
 
 	def test_scheduled_delay_buffer_reaches_scheduled_status_and_aggregates(self):
@@ -236,8 +236,10 @@ class TestBroadcastPath(unittest.TestCase):
 			self.assertIsNotNone(bc_doc.scheduled_time)
 			self.assertEqual(bc_doc.total_recipients, 1)
 
-			# Verify Broadcast Recipient is materialized
-			rec_rows_1 = frappe.get_all("Broadcast Recipient", filters={"broadcast": bc1}, pluck="address")
+			# Verify Channel Message is materialized
+			rec_rows_1 = frappe.get_all(
+				"Channel Message", filters={"broadcast": bc1}, pluck="recipient_address"
+			)
 			self.assertEqual(rec_rows_1, ["+919876543210"])
 
 			# Second lead aggregates
@@ -252,7 +254,9 @@ class TestBroadcastPath(unittest.TestCase):
 		rec_list = frappe.get_doc("Recipient List", bc_doc.recipient_list)
 		self.assertEqual(len(rec_list.contacts), 2)
 
-		rec_rows_2 = sorted(frappe.get_all("Broadcast Recipient", filters={"broadcast": bc1}, pluck="address"))
+		rec_rows_2 = sorted(
+			frappe.get_all("Channel Message", filters={"broadcast": bc1}, pluck="recipient_address")
+		)
 		self.assertEqual(rec_rows_2, ["+919876543210", "+919876543211"])
 
 	def test_scheduled_time_lead_automation_materializes_and_scheduler_dispatches(self):
@@ -293,7 +297,9 @@ class TestBroadcastPath(unittest.TestCase):
 			self.assertEqual(bc_doc.channels[0].recipient_count, 1)
 			self.assertEqual(bc_doc.total_recipients, 1)
 
-			rec_addrs_1 = frappe.get_all("Broadcast Recipient", filters={"broadcast": bc_name}, pluck="address")
+			rec_addrs_1 = frappe.get_all(
+				"Channel Message", filters={"broadcast": bc_name}, pluck="recipient_address"
+			)
 			self.assertEqual(rec_addrs_1, ["+919876543210"])
 
 			# 2. Lead 2 dispatched (aggregates to the same broadcast)
@@ -309,7 +315,9 @@ class TestBroadcastPath(unittest.TestCase):
 			self.assertEqual(bc_doc.channels[0].recipient_count, 2)
 			self.assertEqual(bc_doc.total_recipients, 2)
 
-			rec_addrs_2 = sorted(frappe.get_all("Broadcast Recipient", filters={"broadcast": bc_name}, pluck="address"))
+			rec_addrs_2 = sorted(
+				frappe.get_all("Channel Message", filters={"broadcast": bc_name}, pluck="recipient_address")
+			)
 			self.assertEqual(rec_addrs_2, ["+919876543210", "+919876543211"])
 
 			# 3. Patch clock past scheduled_time and run scheduler
@@ -454,7 +462,7 @@ class TestBroadcastPath(unittest.TestCase):
 			mock_log_instance.warning.assert_called()
 
 		# Ensure no recipients were materialized or added
-		self.assertEqual(frappe.db.count("Broadcast Recipient", {"broadcast": target_bc.name}), 0)
+		self.assertEqual(frappe.db.count("Channel Message", {"broadcast": target_bc.name}), 0)
 
 	def test_target_broadcast_draft_attaches_lead(self):
 		"""When target_broadcast is Draft, attaches lead to its recipient list and updates counts."""
