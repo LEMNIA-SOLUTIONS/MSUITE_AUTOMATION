@@ -1203,7 +1203,7 @@ def _dispatch_bulk_broadcast(automation, step, doc, phone: str, body_params: dic
 
 	Side Effects:
 		Creates or updates Recipient List, Recipient Contact, Broadcast, Broadcast Channel,
-		and Broadcast Recipient rows in the database.
+		and Channel Message rows in the database.
 	"""
 	auto_name = _get(automation, "name")
 	auto_title = _get(automation, "title")
