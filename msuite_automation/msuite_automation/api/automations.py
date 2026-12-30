@@ -1169,24 +1169,6 @@ def _last_run_reason(log_entries: list, key: str = "error") -> str:
 	return ""
 
 
-def _last_run_error(log_entries: list) -> str:
-	"""Extract the most recent step error message from a run log.
-
-	Args:
-		log_entries: List of log entry dictionaries from the run.
-
-	Returns:
-		str: Error message truncated to RUN_ERROR_MAX, or empty string.
-
-	Raises:
-		None.
-
-	Side Effects:
-		None.
-	"""
-	return _last_run_reason(log_entries, "error")
-
-
 def _mark_delivery_failure(run) -> None:
 	"""Show a run as Failed when WhatsApp reports one of its messages as failed after sending.
 
