@@ -581,7 +581,7 @@ def execute(ctx, step) -> StepOutcome:
 			if res.get("status") == "skipped":
 				return step_skipped(res.get("reason"))
 			return step_error(res.get("reason"))
-		return _send(ctx, step, "email", lambda: channels.send_email(a, step, doc, vars=ctx.get("vars")))
+		return _send(ctx, step, "email", lambda: channels.send_email(a, step, doc, vars=ctx.get("vars"), run=ctx.get("run")))
 	if step.step_type == SEND_SMS:
 		return _send(ctx, step, "sms", lambda: channels.send_sms(a, step, doc, vars=ctx.get("vars")))
 	if step.step_type == UPDATE_FIELD:
