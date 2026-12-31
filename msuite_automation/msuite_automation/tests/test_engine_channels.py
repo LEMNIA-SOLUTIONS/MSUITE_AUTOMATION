@@ -91,6 +91,7 @@ class TestChannels(unittest.TestCase):
 		self.assertTrue(channels.send_email(a, step, frappe._dict(doctype="ToDo", name="T1", email_id="a@b.c")))
 		self.assertEqual(sendmail.call_args.kwargs["subject"], "Hi T1")
 
+	@patch(f"{CH}._assert_email_template_active", new=MagicMock())
 	@patch(f"{CH}._email_template_values")
 	@patch(f"{CH}.channel_app")
 	def test_send_email_via_channel_app_with_template(self, ch_app, tpl_values):
@@ -109,14 +110,35 @@ class TestChannels(unittest.TestCase):
 		a = frappe._dict(name="MA-1", email_field="email_id", email_account="override@example.com")
 		step = frappe._dict(step_id="e", email_template="TPL-1", email_subject="", email_body="", attach_print=0)
 		doc = frappe._dict(doctype="CRM Lead", name="L1", email_id="lead@example.com", first_name="Asha")
-		self.assertEqual(channels.send_email(a, step, doc), "CM-EMAIL-1")
+		self.assertEqual(channels.send_email(a, step, doc, run="RUN-1"), "CM-EMAIL-1")
 		kwargs = email_mod.send_email_message.call_args.kwargs
 		self.assertEqual(kwargs["to_email"], "lead@example.com")
 		self.assertEqual(kwargs["subject"], "Welcome Asha")
 		self.assertEqual(kwargs["html_body"], "<p>Hello Asha</p>")
 		self.assertEqual(kwargs["email_account"], "override@example.com")
 		self.assertEqual(kwargs["from_name"], "Sales")
+		self.assertEqual(kwargs["sender_type"], "System")
+		self.assertEqual(kwargs["sender_name"], "Automation: MA-1")
+		self.assertEqual((kwargs["automation"], kwargs["automation_run"]), ("MA-1", "RUN-1"))
 
+	@patch(f"{CH}.frappe.db.get_value")
+	@patch(f"{CH}.frappe.db.exists", return_value=True)
+	def test_inactive_email_template_is_refused(self, exists, get_value):
+		"""Only an active, enabled template passes; a missing one is refused too, and a step without one is fine."""
+		for status, enabled, word in (("Draft", 1, "Draft"), ("Archived", 1, "Archived"), ("Active", 0, "disabled")):
+			with self.subTest(status=status, enabled=enabled):
+				get_value.return_value = frappe._dict(status=status, enabled=enabled)
+				with self.assertRaisesRegex(channels.SendFailed, f"is {word}"):
+					channels._assert_email_template_active("TPL-1")
+		for status, enabled in (("Active", 1), ("", None)):
+			get_value.return_value = frappe._dict(status=status, enabled=enabled)
+			channels._assert_email_template_active("TPL-1")
+		channels._assert_email_template_active(None)
+		exists.return_value = False
+		with self.assertRaisesRegex(channels.SendFailed, "was not found"):
+			channels._assert_email_template_active("TPL-1")
+
+	@patch(f"{CH}._assert_email_template_active", new=MagicMock())
 	@patch(f"{CH}._email_template_values")
 	@patch(f"{CH}.channel_app")
 	def test_send_email_resolves_variable_mappings(self, ch_app, tpl_values):
