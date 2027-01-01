@@ -640,14 +640,14 @@ class TestPersistLastSends(unittest.TestCase):
 			{"path_id": "p1", "node_id": "w1", "status": "Completed", "executed": 1},
 			{"path_id": "p2", "node_id": "w1", "status": "Completed", "executed": 1},
 		]
-		# If keyed only by node_id, p2's error would overwrite p1's success, causing failed=True -> status="Failed".
-		# When keyed by (path_id, node_id), both are tracked, so failed=False -> status="Completed".
+		# If keyed only by node_id, p2's success would overwrite p1's error, causing failed=False -> status="Completed".
+		# When keyed by (path_id, node_id), both are tracked, so failed=True -> status="Failed".
 		log = [
-			{"path_id": "p1", "node_id": "w1", "step_type": "Send WhatsApp", "result": "sent"},
-			{"path_id": "p2", "node_id": "w1", "step_type": "Send WhatsApp", "result": "error"},
+			{"path_id": "p1", "node_id": "w1", "step_type": "Send WhatsApp", "result": "error"},
+			{"path_id": "p2", "node_id": "w1", "step_type": "Send WhatsApp", "result": "sent"},
 		]
 		executor._persist(run, paths, log)
-		self.assertEqual(run.status, "Completed")
+		self.assertEqual(run.status, "Failed")
 
 
 class TestSendDedupeLockUnavailable(unittest.TestCase):

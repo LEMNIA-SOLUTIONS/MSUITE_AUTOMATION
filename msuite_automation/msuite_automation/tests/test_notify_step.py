@@ -1024,10 +1024,10 @@ class TestNotifyStep(unittest.TestCase):
 
 		real_render = notify.render_notify
 
-		def fail_n2(step, doc, owner=None):
+		def fail_n2(step, doc, owner=None, vars=None):
 			if step.step_id == "n2":
 				raise frappe.ValidationError("n2 template error")
-			return real_render(step, doc, owner=owner)
+			return real_render(step, doc, owner=owner, vars=vars)
 
 		with patch.object(notify, "render_notify", side_effect=fail_n2):
 			run1 = executor.run_automation(auto_name, "t1", "ToDo", todo.name)
